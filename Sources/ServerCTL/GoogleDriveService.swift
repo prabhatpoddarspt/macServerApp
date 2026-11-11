@@ -36,40 +36,59 @@ final class GoogleDriveService: ObservableObject {
     @Published var isAuthenticating: Bool = false
     @Published var statusMessage: String? = nil
     @Published var customClientId: String = ""
+    @Published var customClientSecret: String = ""
 
     // Keychain account keys
     private static let tokenAccount = "google-drive-access-token"
     private static let refreshAccount = "google-drive-refresh-token"
     private static let emailAccount = "google-drive-user-email"
     private static let nameAccount = "google-drive-user-name"
+    private static let clientSecretAccount = "google-drive-client-secret"
     private static let clientIdKey = "stt.googleDriveClientId"
     private static let folderName = "OpsDeck Server Backups"
 
     // Default OAuth desktop client ID (standard OAuth client for local desktop apps)
     // Users can override this with their own Google Cloud Client ID if desired
-    static let defaultClientId = "904943714241-e9g5b52c0kcr746c8b090l8m9v0v0s7a.apps.googleusercontent.com"
+    static let defaultClientId = ""
 
     private var activeListener: NWListener? = nil
     private var cachedFolderId: String? = nil
 
     private init() {
         self.customClientId = UserDefaults.standard.string(forKey: Self.clientIdKey) ?? ""
+        self.customClientSecret = Keychain.password(account: Self.clientSecretAccount) ?? ""
         loadSavedCredentials()
     }
 
-    var activeClientId: String {
-        let trimmed = customClientId.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? Self.defaultClientId : trimmed
+    var hasConfiguredClientId: Bool {
+        !customClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func saveCustomClientId(_ id: String) {
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    var activeClientId: String {
+        customClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func saveCredentials(clientId: String, clientSecret: String? = nil) {
+        let trimmed = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.customClientId = trimmed
         if trimmed.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.clientIdKey)
         } else {
             UserDefaults.standard.set(trimmed, forKey: Self.clientIdKey)
         }
+
+        if let secret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            self.customClientSecret = secret
+            if secret.isEmpty {
+                Keychain.delete(account: Self.clientSecretAccount)
+            } else {
+                Keychain.save(password: secret, account: Self.clientSecretAccount)
+            }
+        }
+    }
+
+    func saveCustomClientId(_ id: String) {
+        saveCredentials(clientId: id)
     }
 
     private func loadSavedCredentials() {
@@ -86,9 +105,13 @@ final class GoogleDriveService: ObservableObject {
 
     // MARK: - OAuth 2.0 PKCE Flow
 
-    func startGoogleSignIn(clientId: String? = nil) async throws {
+    func startGoogleSignIn(clientId: String? = nil, clientSecret: String? = nil) async throws {
         if let cid = clientId, !cid.isEmpty {
-            saveCustomClientId(cid)
+            saveCredentials(clientId: cid, clientSecret: clientSecret)
+        }
+
+        guard hasConfiguredClientId else {
+            throw NSError(domain: "GoogleDriveService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Google Cloud Client ID is missing. Please configure your OAuth Client ID first."])
         }
 
         self.isAuthenticating = true
@@ -261,13 +284,17 @@ final class GoogleDriveService: ObservableObject {
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
-        let bodyParams = [
+        var bodyParams = [
             "client_id": activeClientId,
             "code": code,
             "code_verifier": verifier,
             "grant_type": "authorization_code",
             "redirect_uri": redirectURI
         ]
+        let secret = customClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !secret.isEmpty {
+            bodyParams["client_secret"] = secret
+        }
 
         req.httpBody = bodyParams.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.value)" }
             .joined(separator: "&")

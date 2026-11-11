@@ -17,6 +17,7 @@ struct BackupView: View {
     @State private var manualToken = ""
     @State private var manualEmail = ""
     @State private var customClientIdInput = ""
+    @State private var customClientSecretInput = ""
     @State private var isBackingUpToFolder = false
     @State private var isBackingUpToDrive = false
 
@@ -71,13 +72,18 @@ struct BackupView: View {
         .sheet(isPresented: $showManualTokenModal) {
             ManualGoogleAuthSheet(
                 clientId: $customClientIdInput,
+                clientSecret: $customClientSecretInput,
                 token: $manualToken,
                 email: $manualEmail,
-                onSaveClientId: { cid in
-                    driveService.saveCustomClientId(cid)
+                onSaveCredentials: { cid, sec in
+                    driveService.saveCredentials(clientId: cid, clientSecret: sec)
                     showManualTokenModal = false
                     Task {
-                        try? await driveService.startGoogleSignIn(clientId: cid)
+                        do {
+                            try await driveService.startGoogleSignIn(clientId: cid, clientSecret: sec)
+                        } catch {
+                            app.showToast("Google sign in error: \(error.localizedDescription)", isError: true)
+                        }
                     }
                 },
                 onConnectToken: { tok, em in
@@ -230,26 +236,33 @@ struct BackupView: View {
 
                         HStack(spacing: 12) {
                             STTButton(
-                                title: driveService.isAuthenticating ? "Connecting..." : "Sign In with Google Drive",
+                                title: driveService.isAuthenticating ? "Connecting..." : (driveService.hasConfiguredClientId ? "Sign In with Google Drive" : "Connect Google Drive..."),
                                 symbol: "arrow.up.right.square",
                                 kind: .primary
                             ) {
-                                Task {
-                                    do {
-                                        try await driveService.startGoogleSignIn()
-                                    } catch {
-                                        app.showToast("Google sign in error: \(error.localizedDescription)", isError: true)
+                                if driveService.hasConfiguredClientId {
+                                    Task {
+                                        do {
+                                            try await driveService.startGoogleSignIn()
+                                        } catch {
+                                            app.showToast("Google sign in error: \(error.localizedDescription)", isError: true)
+                                        }
                                     }
+                                } else {
+                                    customClientIdInput = driveService.customClientId
+                                    customClientSecretInput = driveService.customClientSecret
+                                    showManualTokenModal = true
                                 }
                             }
                             .disabled(driveService.isAuthenticating)
 
                             STTButton(
-                                title: "Custom OAuth / Access Token...",
+                                title: "Configure Client ID / Token...",
                                 symbol: "slider.horizontal.2.square",
                                 kind: .ghost
                             ) {
                                 customClientIdInput = driveService.customClientId
+                                customClientSecretInput = driveService.customClientSecret
                                 showManualTokenModal = true
                             }
                         }
@@ -874,9 +887,10 @@ struct PasswordPromptSheet: View {
 
 struct ManualGoogleAuthSheet: View {
     @Binding var clientId: String
+    @Binding var clientSecret: String
     @Binding var token: String
     @Binding var email: String
-    let onSaveClientId: (String) -> Void
+    let onSaveCredentials: (String, String?) -> Void
     let onConnectToken: (String, String) -> Void
     let onCancel: () -> Void
 
@@ -888,7 +902,7 @@ struct ManualGoogleAuthSheet: View {
                 Image(systemName: "slider.horizontal.2.square")
                     .font(.system(size: 18))
                     .foregroundStyle(STT.cyan)
-                Text("Google Drive Integration Options")
+                Text("Google Drive Integration Setup")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(STT.zinc100)
                 Spacer()
@@ -898,59 +912,112 @@ struct ManualGoogleAuthSheet: View {
             }
 
             Picker("", selection: $selectedTab) {
-                Text("Custom OAuth Client ID").tag(0)
+                Text("Google Cloud OAuth Client ID").tag(0)
                 Text("Direct Access Token").tag(1)
             }
             .pickerStyle(.segmented)
 
             if selectedTab == 0 {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Enter your Google Cloud Console Desktop Client ID to connect with your own Google Cloud project quota:")
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.zinc300)
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Why do you need a Client ID?")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(STT.zinc200)
+                        Text("Google requires an OAuth 2.0 Client ID to authorize apps with Google Drive. Error 401 'invalid_client' happens when using a placeholder ID. You can create a free Client ID in 2 minutes:")
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc400)
+                            .lineSpacing(2)
+                    }
 
-                    TextField("904943714241-...apps.googleusercontent.com", text: $clientId)
-                        .textFieldStyle(.plain)
-                        .font(STT.monoXs)
-                        .padding(8)
-                        .background(STT.zinc900)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    // Instructions Box
+                    VStack(alignment: .leading, spacing: 4) {
+                        instructionRow(num: "1", text: "Open Google Cloud Console (APIs & Services → Credentials).")
+                        instructionRow(num: "2", text: "Click '+ Create Credentials' → select 'OAuth client ID'.")
+                        instructionRow(num: "3", text: "Choose Application type: 'Desktop app' (name it 'OpsDeck').")
+                        instructionRow(num: "4", text: "Ensure 'Google Drive API' is enabled in APIs & Services → Library.")
+                        instructionRow(num: "5", text: "Copy your Client ID (ends with .apps.googleusercontent.com) and paste below.")
+                    }
+                    .padding(10)
+                    .background(STT.zinc900)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
 
-                    Text("Scope required: https://www.googleapis.com/auth/drive.file")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.zinc500)
+                    HStack {
+                        STTButton(title: "Open Google Cloud Console", symbol: "arrow.up.right", kind: .ghost) {
+                            if let url = URL(string: "https://console.cloud.google.com/apis/credentials") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("OAuth Client ID *")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        TextField("e.g. 123456789-abcdef.apps.googleusercontent.com", text: $clientId)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoXs)
+                            .padding(8)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Client Secret (Optional)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        SecureField("Optional Client Secret (leave empty for public PKCE clients)", text: $clientSecret)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoXs)
+                            .padding(8)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    }
 
                     HStack {
                         STTButton(title: "Cancel", symbol: "xmark", kind: .ghost) { onCancel() }
                         Spacer()
                         STTButton(title: "Save & Sign In", symbol: "arrow.right", kind: .primary) {
-                            onSaveClientId(clientId)
+                            onSaveCredentials(clientId, clientSecret.isEmpty ? nil : clientSecret)
                         }
+                        .disabled(clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .padding(.top, 8)
+                    .padding(.top, 4)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Paste a pre-generated Google OAuth access token:")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("If you already generated an OAuth access token (or service token), paste it here for instant connection:")
                         .font(.system(size: 11))
                         .foregroundStyle(STT.zinc300)
 
-                    TextField("ya29.a0A...", text: $token)
-                        .textFieldStyle(.plain)
-                        .font(STT.monoXs)
-                        .padding(8)
-                        .background(STT.zinc900)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Access Token *")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        TextField("ya29.a0A...", text: $token)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoXs)
+                            .padding(8)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    }
 
-                    TextField("Google Account Email (e.g. user@gmail.com)", text: $email)
-                        .textFieldStyle(.plain)
-                        .font(STT.monoXs)
-                        .padding(8)
-                        .background(STT.zinc900)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Google Account Email *")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        TextField("e.g. user@gmail.com", text: $email)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoXs)
+                            .padding(8)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    }
 
                     HStack {
                         STTButton(title: "Cancel", symbol: "xmark", kind: .ghost) { onCancel() }
@@ -960,13 +1027,27 @@ struct ManualGoogleAuthSheet: View {
                         }
                         .disabled(token.isEmpty || email.isEmpty)
                     }
-                    .padding(.top, 8)
+                    .padding(.top, 4)
                 }
             }
         }
-        .padding(20)
-        .frame(width: 480)
+        .padding(24)
+        .frame(width: 560)
         .background(STT.zinc950)
+    }
+
+    private func instructionRow(num: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(num)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(STT.cyan)
+                .frame(width: 14, height: 14)
+                .background(STT.cyan.opacity(0.15))
+                .clipShape(Circle())
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(STT.zinc300)
+        }
     }
 }
 
