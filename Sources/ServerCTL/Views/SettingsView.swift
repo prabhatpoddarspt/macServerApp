@@ -153,6 +153,8 @@ struct SettingsView: View {
                                     projectsRootCard
                                     securityCard
                                     aboutCard
+                                case .backup:
+                                    BackupView()
                                 case .security, .health, .taskManager, .setup:
                                     EmptyView()
                                 case .cron:
@@ -1469,6 +1471,23 @@ struct SettingsView: View {
                 .foregroundStyle(STT.zinc400)
 
             VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cloud Backup & Disaster Recovery")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(STT.zinc200)
+                        Text("Back up servers, Keychain credentials, Git tokens & Gemini API keys to Google Drive.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc500)
+                    }
+                    Spacer()
+                    STTButton(title: "Manage Cloud Vault", symbol: "arrow.triangle.2.circlepath.icloud.fill", kind: .ghost) {
+                        app.settingsTab = .backup
+                    }
+                }
+
+                Divider().background(STT.border)
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Clear Saved Passwords")

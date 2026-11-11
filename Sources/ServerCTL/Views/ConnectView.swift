@@ -52,6 +52,26 @@ struct ConnectView: View {
                     .shadow(color: .black.opacity(0.6), radius: 8, y: 1)
             }
             Spacer()
+            Button {
+                app.showBackupSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.2.circlepath.icloud.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(STT.cyan)
+                    Text("Cloud Backup & Restore")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(STT.zinc200)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(STT.zinc800.opacity(0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Backup or restore all saved servers, Git tokens, API keys, and settings from Google Drive or vault file.")
+
             FileConnectionsMenu()
         }
     }

@@ -5,6 +5,7 @@ import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General & Connection"
+    case backup = "Cloud & Backup"
     case setup = "Server Setup"
     case security = "Security & Network"
     case health = "Health & Uptime"
@@ -22,6 +23,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: return "slider.horizontal.3"
+        case .backup: return "arrow.triangle.2.circlepath.icloud.fill"
         case .setup: return "wrench.and.screwdriver"
         case .security: return "shield.checkerboard"
         case .health: return "heart.text.square"
@@ -110,6 +112,7 @@ final class AppState: ObservableObject {
     @Published var settingsTab: SettingsTab = .general
     @Published var sidebarCollapsed = false
     @Published var toast: Toast?
+    @Published var showBackupSheet = false
     @Published var activity: [ActivityItem] = []
     @Published var projectsRoot = UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www"
     @Published var terminalFontSize: Double = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
@@ -285,6 +288,7 @@ final class AppState: ObservableObject {
             geminiApiKey = trimmed
             geminiApiKeySaved = true
         }
+        BackupManager.shared.triggerAutoBackupIfEnabled(app: self)
     }
 
     func clearGeminiApiKey() {
@@ -508,6 +512,7 @@ final class AppState: ObservableObject {
 
         self.gitTokens = loaded
         syncDefaultTokenState()
+        BackupManager.shared.triggerAutoBackupIfEnabled(app: self)
     }
 
     private func syncDefaultTokenState() {
@@ -537,6 +542,7 @@ final class AppState: ObservableObject {
         }
 
         syncDefaultTokenState()
+        BackupManager.shared.triggerAutoBackupIfEnabled(app: self)
     }
 
     func addGitToken(name: String, token: String, setAsDefault: Bool = false) {
@@ -606,6 +612,47 @@ final class AppState: ObservableObject {
             Keychain.delete(account: Self.githubKeychainAccount)
             showToast("GitHub token removed")
         }
+    }
+
+    func reloadStateAfterRestore() {
+        savedServers = ServerStore.load()
+        loadGitTokens()
+        if let key = Keychain.password(account: Self.geminiKeychainAccount), !key.isEmpty {
+            geminiApiKey = key
+            geminiApiKeySaved = true
+        } else {
+            geminiApiKey = ""
+            geminiApiKeySaved = false
+        }
+
+        projectsRoot = UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www"
+        terminalFontSize = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
+        refreshInterval = UserDefaults.standard.integer(forKey: "stt.refreshInterval") == 0 ? 1 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
+        defaultShell = UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash"
+        autoScrollTerminal = UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal")
+
+        if let savedHost = UserDefaults.standard.string(forKey: "stt.host"), !savedHost.isEmpty {
+            host = savedHost
+            port = UserDefaults.standard.string(forKey: "stt.port") ?? "22"
+            username = UserDefaults.standard.string(forKey: "stt.user") ?? ""
+            serverName = UserDefaults.standard.string(forKey: "stt.serverName") ?? ""
+            keyPath = UserDefaults.standard.string(forKey: "stt.keyPath") ?? ""
+            useSudo = UserDefaults.standard.bool(forKey: "stt.sudo")
+            if let raw = UserDefaults.standard.string(forKey: "stt.authMethod"), let m = SSHAuthMethod(rawValue: raw) {
+                authMethod = m
+            }
+        }
+
+        tunnelManager.loadTunnels()
+
+        if let first = savedServers.first {
+            apply(server: first)
+        } else {
+            let account = "\(username)@\(host):\(port)"
+            password = Keychain.password(account: account) ?? ""
+            sudoPassword = Keychain.password(account: "sudo:\(account)") ?? ""
+        }
+        showToast("Restored all credentials, servers & settings")
     }
 
     func openMongo(containerID: String) {
@@ -780,6 +827,7 @@ final class AppState: ObservableObject {
         if serverName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             serverName = server.name
         }
+        BackupManager.shared.triggerAutoBackupIfEnabled(app: self)
     }
 
     private func startHeartbeat() {

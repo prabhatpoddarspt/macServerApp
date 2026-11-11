@@ -39,5 +39,28 @@ enum Keychain {
         ]
         SecItemDelete(query as CFDictionary)
     }
+
+    static func allAccounts() -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var out: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess, let items = out as? [[String: Any]] else { return [] }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
+    static func allCredentials() -> [String: String] {
+        var result: [String: String] = [:]
+        for account in allAccounts() {
+            if let pass = password(account: account) {
+                result[account] = pass
+            }
+        }
+        return result
+    }
 }
 

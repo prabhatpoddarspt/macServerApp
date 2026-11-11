@@ -341,7 +341,7 @@ final class SSHTunnelManager: ObservableObject {
     @Published var statuses: [UUID: SSHTunnelStatus] = [:]
     @Published var activeSpecs: [UUID: String] = [:]
 
-    private static let storageKey = "stt.ssh_tunnels_v1"
+    static let storageKey = "stt.ssh_tunnels_v1"
 
     init() {
         loadTunnels()

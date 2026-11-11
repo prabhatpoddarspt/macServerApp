@@ -43,6 +43,13 @@ struct FileMenuCommands: View {
                 }
             }
         }
+
+        Divider()
+
+        Button("Backup & Restore Cloud Vault...") {
+            NotificationCenter.default.post(name: NSNotification.Name("OpenBackupSheet"), object: nil)
+        }
+        .keyboardShortcut("b", modifiers: [.command, .shift])
     }
 }
 
@@ -138,6 +145,13 @@ struct RootView: View {
         }
         .sheet(isPresented: $showOnboardingSheet) {
             OnboardingView(isPresented: $showOnboardingSheet)
+        }
+        .sheet(isPresented: $app.showBackupSheet) {
+            BackupRestoreSheet()
+                .environmentObject(app)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenBackupSheet"))) { _ in
+            app.showBackupSheet = true
         }
         .task {
             if let serverId = resolvedServerId {
