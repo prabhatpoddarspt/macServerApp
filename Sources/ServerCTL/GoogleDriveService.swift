@@ -4,6 +4,30 @@ import AppKit
 import CryptoKit
 import Security
 
+enum BackupFrequency: String, CaseIterable, Identifiable, Codable {
+    case hourly = "Hourly"
+    case daily = "Daily"
+    case weekly = "Weekly"
+
+    var id: String { rawValue }
+
+    var intervalSeconds: TimeInterval {
+        switch self {
+        case .hourly: return 3600
+        case .daily: return 86400
+        case .weekly: return 604800
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .hourly: return "Every hour"
+        case .daily: return "Daily"
+        case .weekly: return "Weekly"
+        }
+    }
+}
+
 struct GoogleDriveBackupFile: Identifiable, Hashable {
     var id: String
     var name: String
@@ -38,6 +62,22 @@ final class GoogleDriveService: ObservableObject {
     @Published var customClientId: String = ""
     @Published var customClientSecret: String = ""
 
+    @Published var backupFrequency: BackupFrequency = {
+        if let raw = UserDefaults.standard.string(forKey: "stt.googleDriveBackupFrequency"),
+           let freq = BackupFrequency(rawValue: raw) {
+            return freq
+        }
+        return .daily
+    }() {
+        didSet {
+            UserDefaults.standard.set(backupFrequency.rawValue, forKey: "stt.googleDriveBackupFrequency")
+        }
+    }
+
+    var lastSyncDate: Date? {
+        UserDefaults.standard.object(forKey: "stt.lastDriveSyncDate") as? Date
+    }
+
     // Keychain account keys
     private static let tokenAccount = "google-drive-access-token"
     private static let refreshAccount = "google-drive-refresh-token"
@@ -47,25 +87,65 @@ final class GoogleDriveService: ObservableObject {
     private static let clientIdKey = "stt.googleDriveClientId"
     private static let folderName = "OpsDeck Server Backups"
 
-    // Default OAuth desktop client ID (standard OAuth client for local desktop apps)
-    // Users can override this with their own Google Cloud Client ID if desired
-    static let defaultClientId = ""
+    // Built-in Google OAuth Desktop Client Credentials provided for seamless sign-in:
+    static let defaultClientId = "267136559909-svak8mb25gnquas5vd5653e9ulcvsmri.apps.googleusercontent.com"
+    static let defaultClientSecret = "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"
 
     private var activeListener: NWListener? = nil
     private var cachedFolderId: String? = nil
+    private var activeRedirectURI: String? = nil
+
+    private static func loadEnvFile() {
+        let candidates = [
+            FileManager.default.currentDirectoryPath + "/.env",
+            Bundle.main.bundlePath + "/.env",
+            Bundle.main.resourcePath.map { $0 + "/.env" },
+            FileManager.default.homeDirectoryForCurrentUser.path + "/.opsdeck.env"
+        ].compactMap { $0 }
+
+        for path in candidates {
+            guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            for line in content.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+                let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if getenv(key) == nil {
+                    setenv(key, val, 1)
+                }
+            }
+            break
+        }
+    }
 
     private init() {
+        Self.loadEnvFile()
         self.customClientId = UserDefaults.standard.string(forKey: Self.clientIdKey) ?? ""
         self.customClientSecret = Keychain.password(account: Self.clientSecretAccount) ?? ""
         loadSavedCredentials()
+        startScheduledSyncTimer()
     }
 
     var hasConfiguredClientId: Bool {
-        !customClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return true
     }
 
     var activeClientId: String {
-        customClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = customClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let env = ProcessInfo.processInfo.environment["GOOGLE_CLIENT_ID"], !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return Self.defaultClientId
+    }
+
+    var activeClientSecret: String {
+        let trimmed = customClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let env = ProcessInfo.processInfo.environment["GOOGLE_CLIENT_SECRET"], !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return Self.defaultClientSecret
     }
 
     func saveCredentials(clientId: String, clientSecret: String? = nil) {
@@ -91,16 +171,59 @@ final class GoogleDriveService: ObservableObject {
         saveCredentials(clientId: id)
     }
 
-    private func loadSavedCredentials() {
-        if let email = Keychain.password(account: Self.emailAccount), !email.isEmpty,
-           let token = Keychain.password(account: Self.tokenAccount), !token.isEmpty {
+    func loadSavedCredentials() {
+        let isConnectedFlag = UserDefaults.standard.bool(forKey: "stt.googleDriveConnected")
+        let savedEmail = UserDefaults.standard.string(forKey: "stt.googleDriveEmail") ?? Keychain.password(account: Self.emailAccount)
+        let token = Keychain.password(account: Self.tokenAccount)
+        let refreshToken = Keychain.password(account: Self.refreshAccount)
+
+        if isConnectedFlag || token != nil || refreshToken != nil {
             self.isConnected = true
-            self.userEmail = email
-            self.userName = Keychain.password(account: Self.nameAccount) ?? email
+            self.userEmail = savedEmail ?? "Google Drive Account"
+            self.userName = UserDefaults.standard.string(forKey: "stt.googleDriveName") ?? Keychain.password(account: Self.nameAccount) ?? self.userEmail
             Task {
                 await self.refreshRemoteBackups()
             }
         }
+    }
+
+    private func startScheduledSyncTimer() {
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 600_000_000_000) // check every 10 minutes
+                await self?.checkAndPerformScheduledSync()
+            }
+        }
+    }
+
+    func syncNow() async throws -> GoogleDriveBackupFile {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd_HHmmss"
+        let timestamp = df.string(from: Date())
+        let filename = "ServerCTL_Backup_\(timestamp).vault"
+
+        let (data, summary) = try BackupManager.shared.createBackup(password: nil)
+        let summaryText = "\(summary.serverCount) servers, \(summary.gitTokenCount) Git tokens, \(summary.tunnelCount) tunnels"
+
+        let uploaded = try await uploadBackup(filename: filename, data: data, summaryText: summaryText)
+
+        BackupManager.shared.lastBackupDate = Date()
+        BackupManager.shared.lastBackupSummary = summaryText
+        UserDefaults.standard.set(Date(), forKey: "stt.lastBackupDate")
+        UserDefaults.standard.set(summaryText, forKey: "stt.lastBackupSummary")
+        UserDefaults.standard.set(Date(), forKey: "stt.lastDriveSyncDate")
+
+        return uploaded
+    }
+
+    func checkAndPerformScheduledSync() async {
+        guard isConnected else { return }
+        let now = Date()
+        if let last = lastSyncDate {
+            let elapsed = now.timeIntervalSince(last)
+            guard elapsed >= backupFrequency.intervalSeconds else { return }
+        }
+        _ = try? await syncNow()
     }
 
     // MARK: - OAuth 2.0 PKCE Flow
@@ -124,6 +247,7 @@ final class GoogleDriveService: ObservableObject {
         // 2. Start local HTTP loopback server on dynamic port
         let port = try await startLoopbackServer(verifier: verifier)
         let redirectURI = "http://127.0.0.1:\(port)/oauth2callback"
+        self.activeRedirectURI = redirectURI
 
         // 3. Construct Google authorization URL
         var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
@@ -207,7 +331,8 @@ final class GoogleDriveService: ObservableObject {
             if let range = req.range(of: "code=") {
                 let sub = req[range.upperBound...]
                 if let end = sub.firstIndex(where: { $0 == "&" || $0 == " " || $0 == "\r" || $0 == "\n" }) {
-                    authCode = String(sub[..<end])
+                    let raw = String(sub[..<end])
+                    authCode = raw.removingPercentEncoding ?? raw
                 }
             }
 
@@ -248,22 +373,17 @@ final class GoogleDriveService: ObservableObject {
             }
 
             Task { @MainActor in
-                self.stopLoopbackServer()
-            }
-
-            if let code = authCode {
-                Task { @MainActor in
-                    do {
-                        let redirectURI = "http://127.0.0.1:\(self.activeListener?.port?.rawValue ?? 0)/oauth2callback"
-                        try await self.exchangeCodeForTokens(code: code, verifier: verifier, redirectURI: redirectURI)
-                    } catch {
-                        self.statusMessage = "Authentication failed: \(error.localizedDescription)"
-                        self.isAuthenticating = false
-                    }
-                }
-            } else {
-                Task { @MainActor in
+                defer { self.stopLoopbackServer() }
+                guard let code = authCode, let redirectURI = self.activeRedirectURI else {
                     self.statusMessage = "Failed to extract authorization code from redirect"
+                    self.isAuthenticating = false
+                    return
+                }
+
+                do {
+                    try await self.exchangeCodeForTokens(code: code, verifier: verifier, redirectURI: redirectURI)
+                } catch {
+                    self.statusMessage = "Authentication failed: \(error.localizedDescription)"
                     self.isAuthenticating = false
                 }
             }
@@ -273,6 +393,7 @@ final class GoogleDriveService: ObservableObject {
     private func stopLoopbackServer() {
         activeListener?.cancel()
         activeListener = nil
+        activeRedirectURI = nil
     }
 
     // MARK: - Token Exchange & User Profile
@@ -284,21 +405,30 @@ final class GoogleDriveService: ObservableObject {
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
-        var bodyParams = [
+        var bodyParams: [String: String] = [
             "client_id": activeClientId,
             "code": code,
             "code_verifier": verifier,
             "grant_type": "authorization_code",
             "redirect_uri": redirectURI
         ]
-        let secret = customClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = activeClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         if !secret.isEmpty {
             bodyParams["client_secret"] = secret
         }
 
-        req.httpBody = bodyParams.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.value)" }
-            .joined(separator: "&")
-            .data(using: .utf8)
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+
+        let bodyString = bodyParams.compactMap { key, value in
+            guard let encKey = key.addingPercentEncoding(withAllowedCharacters: allowed),
+                  let encVal = value.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                return nil
+            }
+            return "\(encKey)=\(encVal)"
+        }.joined(separator: "&")
+
+        req.httpBody = bodyString.data(using: .utf8)
 
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -322,6 +452,9 @@ final class GoogleDriveService: ObservableObject {
         try await fetchUserInfo(token: tokenObj.access_token)
 
         self.isConnected = true
+        UserDefaults.standard.set(true, forKey: "stt.googleDriveConnected")
+        UserDefaults.standard.set(self.userEmail, forKey: "stt.googleDriveEmail")
+        UserDefaults.standard.set(self.userName, forKey: "stt.googleDriveName")
         self.isAuthenticating = false
         self.statusMessage = "Connected as \(self.userEmail ?? "User")"
 
@@ -331,6 +464,8 @@ final class GoogleDriveService: ObservableObject {
     func connectWithManualToken(accessToken: String, userEmail: String) async throws {
         Keychain.save(password: accessToken, account: Self.tokenAccount)
         Keychain.save(password: userEmail, account: Self.emailAccount)
+        UserDefaults.standard.set(true, forKey: "stt.googleDriveConnected")
+        UserDefaults.standard.set(userEmail, forKey: "stt.googleDriveEmail")
         self.isConnected = true
         self.userEmail = userEmail
         self.userName = userEmail
@@ -353,6 +488,8 @@ final class GoogleDriveService: ObservableObject {
             let name = info.name ?? email
             Keychain.save(password: email, account: Self.emailAccount)
             Keychain.save(password: name, account: Self.nameAccount)
+            UserDefaults.standard.set(email, forKey: "stt.googleDriveEmail")
+            UserDefaults.standard.set(name, forKey: "stt.googleDriveName")
             self.userEmail = email
             self.userName = name
             if let pic = info.picture, let u = URL(string: pic) {
@@ -361,8 +498,57 @@ final class GoogleDriveService: ObservableObject {
         }
     }
 
+    func refreshAccessToken() async throws -> String {
+        guard let refreshToken = Keychain.password(account: Self.refreshAccount), !refreshToken.isEmpty else {
+            throw NSError(domain: "GoogleDriveService", code: 401, userInfo: [NSLocalizedDescriptionKey: "No refresh token available. Please sign in again."])
+        }
+
+        var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        var bodyParams: [String: String] = [
+            "client_id": activeClientId,
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken
+        ]
+        let secret = activeClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !secret.isEmpty {
+            bodyParams["client_secret"] = secret
+        }
+
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let bodyString = bodyParams.compactMap { key, value in
+            guard let encKey = key.addingPercentEncoding(withAllowedCharacters: allowed),
+                  let encVal = value.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                return nil
+            }
+            return "\(encKey)=\(encVal)"
+        }.joined(separator: "&")
+
+        req.httpBody = bodyString.data(using: .utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let errorText = String(data: data, encoding: .utf8) ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"
+            throw NSError(domain: "GoogleDriveService", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token refresh failed: \(errorText)"])
+        }
+
+        struct RefreshResponse: Codable {
+            let access_token: String
+            let expires_in: Int?
+        }
+        let tokenObj = try JSONDecoder().decode(RefreshResponse.self, from: data)
+        Keychain.save(password: tokenObj.access_token, account: Self.tokenAccount)
+        return tokenObj.access_token
+    }
+
     private func validAccessToken() async throws -> String {
         guard let token = Keychain.password(account: Self.tokenAccount), !token.isEmpty else {
+            if Keychain.password(account: Self.refreshAccount) != nil {
+                return try await refreshAccessToken()
+            }
             throw NSError(domain: "GoogleDriveService", code: 401, userInfo: [NSLocalizedDescriptionKey: "Not connected to Google Drive."])
         }
         return token
@@ -370,30 +556,69 @@ final class GoogleDriveService: ObservableObject {
 
     // MARK: - Drive API Operations
 
+    private func parseGoogleError(data: Data, statusCode: Int) -> String {
+        struct GoogleApiError: Codable {
+            struct ErrorBody: Codable {
+                let code: Int?
+                let message: String?
+                struct Detail: Codable {
+                    let message: String?
+                    let reason: String?
+                }
+                let errors: [Detail]?
+            }
+            let error: ErrorBody?
+        }
+
+        if let parsed = try? JSONDecoder().decode(GoogleApiError.self, from: data),
+           let msg = parsed.error?.message, !msg.isEmpty {
+            return msg
+        }
+        if let str = String(data: data, encoding: .utf8), !str.isEmpty {
+            return str
+        }
+        return "HTTP \(statusCode)"
+    }
+
     private func getOrCreateBackupFolder(token: String) async throws -> String {
-        if let cached = cachedFolderId { return cached }
+        if let cached = cachedFolderId, !cached.isEmpty { return cached }
 
         // 1. Search for existing folder
         let query = "name = '\(Self.folderName)' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
         let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let searchURL = URL(string: "https://www.googleapis.com/drive/v3/files?q=\(encodedQuery)&fields=files(id,name)")!
+        let searchURL = URL(string: "https://www.googleapis.com/drive/v3/files?q=\(encodedQuery)&fields=files(id,name)&spaces=drive")!
 
-        var req = URLRequest(url: searchURL)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        var searchReq = URLRequest(url: searchURL)
+        searchReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, _) = try await URLSession.shared.data(for: req)
-        struct FolderSearch: Codable {
-            struct FileItem: Codable { let id: String; let name: String }
-            let files: [FileItem]
+        let (searchData, searchResp) = try await URLSession.shared.data(for: searchReq)
+        if let http = searchResp as? HTTPURLResponse {
+            if http.statusCode == 401 && Keychain.password(account: Self.refreshAccount) != nil {
+                let newToken = try await refreshAccessToken()
+                return try await getOrCreateBackupFolder(token: newToken)
+            }
+            if !(200...299).contains(http.statusCode) {
+                let errMsg = parseGoogleError(data: searchData, statusCode: http.statusCode)
+                throw NSError(domain: "GoogleDriveService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Drive search failed: \(errMsg)"])
+            }
         }
 
-        if let search = try? JSONDecoder().decode(FolderSearch.self, from: data), let first = search.files.first {
-            self.cachedFolderId = first.id
-            return first.id
+        struct FolderSearch: Codable {
+            struct FileItem: Codable {
+                let id: String?
+                let name: String?
+            }
+            let files: [FileItem]?
+        }
+
+        if let search = try? JSONDecoder().decode(FolderSearch.self, from: searchData),
+           let firstId = search.files?.first?.id, !firstId.isEmpty {
+            self.cachedFolderId = firstId
+            return firstId
         }
 
         // 2. Create folder if not found
-        let createURL = URL(string: "https://www.googleapis.com/drive/v3/files")!
+        let createURL = URL(string: "https://www.googleapis.com/drive/v3/files?fields=id,name")!
         var createReq = URLRequest(url: createURL)
         createReq.httpMethod = "POST"
         createReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -405,11 +630,25 @@ final class GoogleDriveService: ObservableObject {
         ]
         createReq.httpBody = try JSONSerialization.data(withJSONObject: meta)
 
-        let (createData, _) = try await URLSession.shared.data(for: createReq)
-        struct FolderCreate: Codable { let id: String }
-        let created = try JSONDecoder().decode(FolderCreate.self, from: createData)
-        self.cachedFolderId = created.id
-        return created.id
+        let (createData, createResp) = try await URLSession.shared.data(for: createReq)
+        guard let http = createResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (createResp as? HTTPURLResponse)?.statusCode ?? 0
+            let errMsg = parseGoogleError(data: createData, statusCode: status)
+            throw NSError(domain: "GoogleDriveService", code: status, userInfo: [NSLocalizedDescriptionKey: "Failed to create folder '\(Self.folderName)': \(errMsg)"])
+        }
+
+        struct FolderCreate: Codable {
+            let id: String?
+            let name: String?
+        }
+
+        let created = try? JSONDecoder().decode(FolderCreate.self, from: createData)
+        if let folderId = created?.id, !folderId.isEmpty {
+            self.cachedFolderId = folderId
+            return folderId
+        }
+
+        throw NSError(domain: "GoogleDriveService", code: 3, userInfo: [NSLocalizedDescriptionKey: "Google Drive returned folder without an ID."])
     }
 
     func uploadBackup(filename: String, data: Data, summaryText: String) async throws -> GoogleDriveBackupFile {
@@ -417,10 +656,15 @@ final class GoogleDriveService: ObservableObject {
         defer { self.isLoading = false }
 
         let token = try await validAccessToken()
-        let folderId = try await getOrCreateBackupFolder(token: token)
+
+        // Try getting or creating the folder, fall back to root if folder creation isn't allowed
+        var parents: [String] = []
+        if let folderId = try? await getOrCreateBackupFolder(token: token), !folderId.isEmpty {
+            parents.append(folderId)
+        }
 
         let boundary = "OpsDeckVault_\(UUID().uuidString)"
-        let uploadURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")!
+        let uploadURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name")!
 
         var req = URLRequest(url: uploadURL)
         req.httpMethod = "POST"
@@ -431,12 +675,16 @@ final class GoogleDriveService: ObservableObject {
         // Metadata Part
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Type: application/json; charset=UTF-8\r\n\r\n".data(using: .utf8)!)
-        let metadata: [String: Any] = [
+
+        var metadata: [String: Any] = [
             "name": filename,
-            "parents": [folderId],
             "description": summaryText,
             "mimeType": "application/octet-stream"
         ]
+        if !parents.isEmpty {
+            metadata["parents"] = parents
+        }
+
         body.append(try JSONSerialization.data(withJSONObject: metadata))
         body.append("\r\n".data(using: .utf8)!)
 
@@ -450,21 +698,25 @@ final class GoogleDriveService: ObservableObject {
 
         let (respData, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let errorText = String(data: respData, encoding: .utf8) ?? "Unknown upload error"
-            throw NSError(domain: "GoogleDriveService", code: 3, userInfo: [NSLocalizedDescriptionKey: "Upload to Google Drive failed: \(errorText)"])
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let errMsg = parseGoogleError(data: respData, statusCode: status)
+            throw NSError(domain: "GoogleDriveService", code: status, userInfo: [NSLocalizedDescriptionKey: "Upload to Google Drive failed (\(status)): \(errMsg)"])
         }
 
         struct UploadResponse: Codable {
-            let id: String
-            let name: String
+            let id: String?
+            let name: String?
         }
 
-        let uploaded = try JSONDecoder().decode(UploadResponse.self, from: respData)
+        let uploaded = try? JSONDecoder().decode(UploadResponse.self, from: respData)
+        let fileId = uploaded?.id ?? UUID().uuidString
+        let returnedName = uploaded?.name ?? filename
+
         await refreshRemoteBackups()
 
         return GoogleDriveBackupFile(
-            id: uploaded.id,
-            name: uploaded.name,
+            id: fileId,
+            name: returnedName,
             sizeBytes: Int64(data.count),
             createdAt: Date(),
             summaryText: summaryText
@@ -478,37 +730,52 @@ final class GoogleDriveService: ObservableObject {
 
         do {
             let token = try await validAccessToken()
-            let folderId = try await getOrCreateBackupFolder(token: token)
+            let folderId = try? await getOrCreateBackupFolder(token: token)
 
-            let query = "'\(folderId)' in parents and trashed = false"
+            let query: String
+            if let fid = folderId, !fid.isEmpty {
+                query = "('\(fid)' in parents or name contains 'ServerCTL_Backup_') and trashed = false"
+            } else {
+                query = "name contains 'ServerCTL_Backup_' and trashed = false"
+            }
+
             let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
             let listURL = URL(string: "https://www.googleapis.com/drive/v3/files?q=\(encodedQuery)&fields=files(id,name,size,createdTime,modifiedTime,description)&orderBy=createdTime%20desc")!
 
             var req = URLRequest(url: listURL)
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let errMsg = parseGoogleError(data: data, statusCode: status)
+                self.statusMessage = "Could not list remote backups: \(errMsg)"
+                return
+            }
+
             struct RemoteListResponse: Codable {
                 struct RemoteItem: Codable {
-                    let id: String
-                    let name: String
+                    let id: String?
+                    let name: String?
                     let size: String?
                     let createdTime: String?
                     let description: String?
                 }
-                let files: [RemoteItem]
+                let files: [RemoteItem]?
             }
 
-            let resp = try JSONDecoder().decode(RemoteListResponse.self, from: data)
+            let resp = try? JSONDecoder().decode(RemoteListResponse.self, from: data)
             let isoFormatter = ISO8601DateFormatter()
 
-            self.remoteBackups = resp.files.map { item in
+            self.remoteBackups = (resp?.files ?? []).compactMap { item in
+                guard let id = item.id, !id.isEmpty else { return nil }
+                let name = item.name ?? "Backup.vault"
                 let sz = Int64(item.size ?? "0") ?? 0
                 let date = item.createdTime.flatMap { isoFormatter.date(from: $0) } ?? Date()
                 let desc = item.description ?? "Encrypted ServerCTL Backup"
                 return GoogleDriveBackupFile(
-                    id: item.id,
-                    name: item.name,
+                    id: id,
+                    name: name,
                     sizeBytes: sz,
                     createdAt: date,
                     summaryText: desc
@@ -531,7 +798,9 @@ final class GoogleDriveService: ObservableObject {
 
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw NSError(domain: "GoogleDriveService", code: 4, userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"])
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let errMsg = parseGoogleError(data: data, statusCode: status)
+            throw NSError(domain: "GoogleDriveService", code: status, userInfo: [NSLocalizedDescriptionKey: "Download failed (\(status)): \(errMsg)"])
         }
 
         return data
@@ -545,7 +814,13 @@ final class GoogleDriveService: ObservableObject {
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        _ = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let errMsg = parseGoogleError(data: data, statusCode: status)
+            throw NSError(domain: "GoogleDriveService", code: status, userInfo: [NSLocalizedDescriptionKey: "Delete failed (\(status)): \(errMsg)"])
+        }
+
         await refreshRemoteBackups()
     }
 
@@ -554,6 +829,9 @@ final class GoogleDriveService: ObservableObject {
         Keychain.delete(account: Self.refreshAccount)
         Keychain.delete(account: Self.emailAccount)
         Keychain.delete(account: Self.nameAccount)
+        UserDefaults.standard.removeObject(forKey: "stt.googleDriveConnected")
+        UserDefaults.standard.removeObject(forKey: "stt.googleDriveEmail")
+        UserDefaults.standard.removeObject(forKey: "stt.googleDriveName")
         self.isConnected = false
         self.userEmail = nil
         self.userName = nil

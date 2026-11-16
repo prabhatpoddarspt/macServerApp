@@ -206,58 +206,57 @@ struct BackupView: View {
     private var googleDriveCard: some View {
         STTCard {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    HStack(spacing: 8) {
-                        Image(systemName: "externaldrive.badge.icloud")
-                            .font(.system(size: 16))
-                            .foregroundStyle(Color(red: 66/255, green: 133/255, blue: 244/255))
-                        Text("GOOGLE DRIVE CLOUD SYNC")
-                            .font(STT.monoXs)
-                            .tracking(1)
-                            .foregroundStyle(STT.zinc400)
-                    }
+                HStack(spacing: 8) {
+                    Image(systemName: "externaldrive.badge.icloud")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Color(red: 66/255, green: 133/255, blue: 244/255))
+                    Text("GOOGLE DRIVE CLOUD SYNC")
+                        .font(STT.monoXs)
+                        .tracking(1)
+                        .foregroundStyle(STT.zinc400)
+
                     Spacer()
+
                     if driveService.isConnected {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle().fill(STT.emerald).frame(width: 7, height: 7)
                             Text(driveService.userEmail ?? "Connected")
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.emerald)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(STT.emerald.opacity(0.12))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(STT.emerald.opacity(0.3), lineWidth: 1))
                     }
                 }
 
                 if !driveService.isConnected {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Connect your Google Drive account to store encrypted disaster recovery backups directly in your private cloud. Backups are encrypted with AES-256-GCM before uploading, so no one can read your passwords or tokens.")
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Connect your Google Drive account to store encrypted disaster recovery backups directly in your private cloud. Backups are encrypted with AES-256-GCM before uploading, so no one can read your passwords, tokens, or server credentials.")
                             .font(.system(size: 12))
                             .foregroundStyle(STT.zinc300)
                             .lineSpacing(2)
 
                         HStack(spacing: 12) {
                             STTButton(
-                                title: driveService.isAuthenticating ? "Connecting..." : (driveService.hasConfiguredClientId ? "Sign In with Google Drive" : "Connect Google Drive..."),
-                                symbol: "arrow.up.right.square",
+                                title: driveService.isAuthenticating ? "Connecting to Google..." : "Sign In with Google Drive",
+                                symbol: driveService.isAuthenticating ? "arrow.triangle.2.circlepath" : "arrow.up.right.square",
                                 kind: .primary
                             ) {
-                                if driveService.hasConfiguredClientId {
-                                    Task {
-                                        do {
-                                            try await driveService.startGoogleSignIn()
-                                        } catch {
-                                            app.showToast("Google sign in error: \(error.localizedDescription)", isError: true)
-                                        }
+                                Task {
+                                    do {
+                                        try await driveService.startGoogleSignIn()
+                                    } catch {
+                                        app.showToast("Google sign in failed: \(error.localizedDescription)", isError: true)
                                     }
-                                } else {
-                                    customClientIdInput = driveService.customClientId
-                                    customClientSecretInput = driveService.customClientSecret
-                                    showManualTokenModal = true
                                 }
                             }
                             .disabled(driveService.isAuthenticating)
 
                             STTButton(
-                                title: "Configure Client ID / Token...",
+                                title: "Custom Credentials...",
                                 symbol: "slider.horizontal.2.square",
                                 kind: .ghost
                             ) {
@@ -274,27 +273,44 @@ struct BackupView: View {
                         }
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        // Action row: Sync Now + Frequency Selector + Refresh + Disconnect
                         HStack(spacing: 12) {
                             STTButton(
-                                title: isBackingUpToDrive ? "Uploading to Drive..." : "Backup to Google Drive Now",
-                                symbol: isBackingUpToDrive ? "arrow.triangle.2.circlepath" : "icloud.and.arrow.up.fill",
+                                title: isBackingUpToDrive ? "Syncing..." : "Sync Now",
+                                symbol: isBackingUpToDrive ? "arrow.triangle.2.circlepath" : "arrow.triangle.2.circlepath.icloud.fill",
                                 kind: .primary
                             ) {
                                 backupToGoogleDrive()
                             }
                             .disabled(isBackingUpToDrive || driveService.isLoading)
 
+                            Divider().frame(height: 20).background(STT.border)
+
+                            HStack(spacing: 8) {
+                                Text("Frequency:")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+
+                                Picker("", selection: $driveService.backupFrequency) {
+                                    ForEach(BackupFrequency.allCases) { freq in
+                                        Text(freq.rawValue).tag(freq)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 210)
+                            }
+
+                            Spacer()
+
                             STTButton(
-                                title: "Refresh Backups",
+                                title: "Refresh",
                                 symbol: "arrow.clockwise",
                                 kind: .ghost
                             ) {
                                 Task { await driveService.refreshRemoteBackups() }
                             }
                             .disabled(driveService.isLoading)
-
-                            Spacer()
 
                             STTButton(
                                 title: "Disconnect",
@@ -306,14 +322,66 @@ struct BackupView: View {
                             }
                         }
 
+                        // Status info bar
+                        HStack(spacing: 16) {
+                            if let last = driveService.lastSyncDate ?? backupManager.lastBackupDate {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(STT.zinc400)
+                                    Text("Last Synced: \(formattedDate(last))")
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc400)
+                                }
+                            } else {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(STT.zinc500)
+                                    Text("Not yet synced to Google Drive")
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc500)
+                                }
+                            }
+
+                            HStack(spacing: 5) {
+                                Image(systemName: "repeat")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.zinc400)
+                                Text("Auto-sync: \(driveService.backupFrequency.subtitle)")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.zinc400)
+                                Text("Folder: OpsDeck Server Backups")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(STT.zinc900.opacity(0.5))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+
                         // Remote backups table
                         if driveService.remoteBackups.isEmpty {
-                            Text(driveService.isLoading ? "Loading backups from Google Drive..." : "No backups found in Google Drive folder 'OpsDeck Server Backups'. Click 'Backup to Google Drive Now' to create one.")
+                            Text(driveService.isLoading ? "Loading backups from Google Drive..." : "No backups found in Google Drive folder 'OpsDeck Server Backups'. Click 'Sync Now' to create your first cloud backup.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(STT.zinc500)
                                 .padding(.vertical, 8)
                         } else {
-                            VStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("CLOUD RECOVERY BACKUPS (\(driveService.remoteBackups.count))")
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc500)
+                                    Spacer()
+                                }
+
                                 ForEach(driveService.remoteBackups) { file in
                                     remoteBackupRow(file: file)
                                 }
@@ -626,28 +694,10 @@ struct BackupView: View {
         isBackingUpToDrive = true
         Task {
             do {
-                let df = DateFormatter()
-                df.dateFormat = "yyyy-MM-dd_HHmmss"
-                let timestamp = df.string(from: Date())
-                let filename = "ServerCTL_Backup_\(timestamp).vault"
-
-                let (data, summary) = try backupManager.createBackup(password: nil)
-                let summaryText = "\(summary.serverCount) servers, \(summary.gitTokenCount) Git tokens, \(summary.tunnelCount) tunnels"
-
-                _ = try await driveService.uploadBackup(
-                    filename: filename,
-                    data: data,
-                    summaryText: summaryText
-                )
-
-                backupManager.lastBackupDate = Date()
-                backupManager.lastBackupSummary = summaryText
-                UserDefaults.standard.set(Date(), forKey: "stt.lastBackupDate")
-                UserDefaults.standard.set(summaryText, forKey: "stt.lastBackupSummary")
-
-                app.showToast("Successfully backed up to Google Drive!")
+                _ = try await driveService.syncNow()
+                app.showToast("Successfully synced backup to Google Drive!")
             } catch {
-                app.showToast("Google Drive backup failed: \(error.localizedDescription)", isError: true)
+                app.showToast("Google Drive sync failed: \(error.localizedDescription)", isError: true)
             }
             isBackingUpToDrive = false
         }

@@ -22,3 +22,6 @@ android/*.iml
 android/app/*.iml
 local.properties
 .gradle/
+
+# Secrets
+.env

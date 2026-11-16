@@ -36,6 +36,7 @@ app: build
 	cp "$(ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	cp Resources/LoginBackground.png "$(APP_BUNDLE)/Contents/Resources/LoginBackground.png"
 	cp -R Resources/terminal "$(APP_BUNDLE)/Contents/Resources/terminal"
+	@if [ -f .env ]; then cp .env "$(APP_BUNDLE)/Contents/Resources/.env"; fi
 	chmod +x "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
 	codesign --force --deep --sign - "$(APP_BUNDLE)"
 	touch "$(APP_BUNDLE)"
