@@ -97,7 +97,7 @@ struct PM2Process: Identifiable, Hashable {
 
     var isRestartingLoop: Bool {
         let st = status.lowercased()
-        return st.contains("errored") || st.contains("restarting") || (st.contains("stopped") && restarts > 0) || restarts >= 5
+        return st.contains("errored") || st.contains("restarting")
     }
 }
 
@@ -1183,6 +1183,7 @@ struct RemoteFile: Identifiable, Hashable {
     var size: Int64
     var modified: Date?
     var mode: String
+    var linkTarget: String = ""
 }
 
 enum RemoteError: LocalizedError {
@@ -1215,6 +1216,9 @@ enum Formatters {
         f.unitsStyle = .abbreviated
         return f.localizedString(for: date, relativeTo: Date())
     }
+
+    /// Decimal digits with no grouping. SwiftUI `Text` formats interpolated ints for the current locale, which turns ports and PIDs into values like 27,017.
+    static func digits(_ n: Int) -> String { String(n) }
 
     static func bytes(_ n: Int64) -> String {
         if n < 1024 { return "\(n) B" }
@@ -1600,6 +1604,7 @@ struct HealthHistoryPoint: Identifiable, Hashable {
     var cpu: Double
     var ram: Double
     var disk: Double
+    var connections: Int = 0
 }
 
 // MARK: - Security, Firewall & SSL Models

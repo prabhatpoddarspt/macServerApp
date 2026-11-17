@@ -116,7 +116,7 @@ final class AppState: ObservableObject {
     @Published var activity: [ActivityItem] = []
     @Published var projectsRoot = UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www"
     @Published var terminalFontSize: Double = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
-    @Published var refreshInterval: Int = UserDefaults.standard.object(forKey: "stt.refreshInterval") == nil ? 1 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
+    @Published var refreshInterval: Int = UserDefaults.standard.object(forKey: "stt.refreshInterval") == nil ? 5 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
     @Published var pendingTerminalCommand: String = ""
     @Published var defaultShell: String = UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash"
     @Published var autoScrollTerminal: Bool = UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal")
@@ -303,6 +303,14 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(1, forKey: "stt.refreshInterval")
             UserDefaults.standard.set(true, forKey: "stt.refreshInterval_v2")
         }
+        // v2 forced every install onto a 1s poll. That sudo loop was the top CPU process on a 2-core server.
+        if UserDefaults.standard.object(forKey: "stt.refreshInterval_v3") == nil {
+            if refreshInterval == 1 {
+                refreshInterval = 5
+                UserDefaults.standard.set(5, forKey: "stt.refreshInterval")
+            }
+            UserDefaults.standard.set(true, forKey: "stt.refreshInterval_v3")
+        }
         NotificationManager.shared.requestAuthorization()
         let account = "\(username)@\(host):\(port)"
         if let saved = Keychain.password(account: account) {
@@ -438,6 +446,9 @@ final class AppState: ObservableObject {
         failedLogins = []
         knownSessionKeys.removeAll()
         hasTrackedInitialSessions = false
+        healthHistory = []
+        dashboardCpuHistory = []
+        dashboardRamHistory = []
         page = .dashboard
         if !quiet {
             log("SSH disconnected", status: .success)
@@ -627,7 +638,7 @@ final class AppState: ObservableObject {
 
         projectsRoot = UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www"
         terminalFontSize = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
-        refreshInterval = UserDefaults.standard.integer(forKey: "stt.refreshInterval") == 0 ? 1 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
+        refreshInterval = UserDefaults.standard.integer(forKey: "stt.refreshInterval") == 0 ? 5 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
         defaultShell = UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash"
         autoScrollTerminal = UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal")
 
@@ -757,10 +768,14 @@ final class AppState: ObservableObject {
 
     func log(_ action: String, status: ActivityItem.Status = .success, project: String? = nil) {
         activity.insert(
-            ActivityItem(action: action, projectName: project, userName: username, status: status),
+            ActivityItem(action: action, projectName: project, userName: username, status: status, serverKey: currentServerKey),
             at: 0
         )
         if activity.count > 80 { activity = Array(activity.prefix(80)) }
+    }
+
+    var activityForCurrentServer: [ActivityItem] {
+        activity.filter { $0.serverKey == currentServerKey }
     }
 
     func apply(server: SavedServer) {
@@ -1914,11 +1929,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    func recordHealthHistory(cpu: Double, ram: Double) {
+    func recordHealthHistory(cpu: Double, ram: Double, disk: Double, connections: Int) {
         dashboardCpuHistory.append(cpu)
         if dashboardCpuHistory.count > 45 { dashboardCpuHistory.removeFirst() }
         dashboardRamHistory.append(ram)
         if dashboardRamHistory.count > 45 { dashboardRamHistory.removeFirst() }
+        healthHistory.append(HealthHistoryPoint(timestamp: Date(), cpu: cpu, ram: ram, disk: disk, connections: connections))
+        if healthHistory.count > 60 { healthHistory.removeFirst() }
     }
 
     func evaluateHealthTelemetry(cpu: Double, ram: Double, disk: Double) {
@@ -1981,6 +1998,7 @@ final class AppState: ObservableObject {
         guard isConnected else { return }
         if let h = try? await session.fetchHealth() {
             await MainActor.run {
+                self.recordHealthHistory(cpu: h.cpu, ram: h.ram, disk: h.disk, connections: h.connections)
                 self.evaluateHealthTelemetry(cpu: h.cpu, ram: h.ram, disk: h.disk)
             }
         }
@@ -2240,5 +2258,6 @@ struct ActivityItem: Identifiable {
     let projectName: String?
     let userName: String
     let status: Status
+    let serverKey: String
     let timestamp = Date()
 }

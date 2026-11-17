@@ -283,7 +283,7 @@ struct TunnelsView: View {
                     Text(preset.name)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(STT.zinc200)
-                    Text(preset.type == .dynamic ? ":\(preset.localPort) SOCKS5" : (preset.type == .local ? ":\(preset.localPort) ➔ :\(preset.remotePort)" : ":\(preset.remotePort) ➔ :\(preset.localPort)"))
+                    Text(verbatim: preset.type == .dynamic ? ":\(Formatters.digits(preset.localPort)) SOCKS5" : (preset.type == .local ? ":\(Formatters.digits(preset.localPort)) ➔ :\(Formatters.digits(preset.remotePort))" : ":\(Formatters.digits(preset.remotePort)) ➔ :\(Formatters.digits(preset.localPort))"))
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc500)
                 }
@@ -389,7 +389,7 @@ struct TunnelsView: View {
                 Circle()
                     .fill(isConfigured ? STT.emerald : STT.cyan)
                     .frame(width: 5, height: 5)
-                Text(":\(p.port)")
+                Text(verbatim: ":\(Formatters.digits(p.port))")
                     .font(STT.monoSmBold)
                     .foregroundStyle(STT.zinc100)
                 Text(p.processName)
@@ -619,7 +619,7 @@ struct TunnelsView: View {
                     Text(tunnel.type == .remote ? "Remote Server" : "My Mac (Local)")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(STT.zinc400)
-                    Text(tunnel.type == .remote ? ":\(tunnel.remotePort)" : "\(tunnel.localHost):\(tunnel.localPort)")
+                    Text(verbatim: tunnel.type == .remote ? ":\(Formatters.digits(tunnel.remotePort))" : "\(tunnel.localHost):\(Formatters.digits(tunnel.localPort))")
                         .font(STT.monoSmBold)
                         .foregroundStyle(STT.zinc100)
                 }
@@ -667,7 +667,7 @@ struct TunnelsView: View {
                     Text(tunnel.type == .dynamic ? "Remote VPC / Internet" : (tunnel.type == .remote ? "My Mac (Local)" : "Remote Server"))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(STT.zinc400)
-                    Text(tunnel.type == .dynamic ? "Dynamic Route" : (tunnel.type == .remote ? "\(tunnel.localHost):\(tunnel.localPort)" : "\(tunnel.remoteHost):\(tunnel.remotePort)"))
+                    Text(verbatim: tunnel.type == .dynamic ? "Dynamic Route" : (tunnel.type == .remote ? "\(tunnel.localHost):\(Formatters.digits(tunnel.localPort))" : "\(tunnel.remoteHost):\(Formatters.digits(tunnel.remotePort))"))
                         .font(STT.monoSmBold)
                         .foregroundStyle(STT.zinc100)
                 }

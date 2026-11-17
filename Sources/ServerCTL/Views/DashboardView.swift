@@ -99,8 +99,8 @@ struct DashboardView: View {
                             Button("5 seconds") { app.updateRefreshInterval(5) }
                             Button("10 seconds") { app.updateRefreshInterval(10) }
                             Divider()
-                            Button(app.refreshInterval > 0 ? "Pause Auto-Refresh" : "Resume (1s Live)") {
-                                app.updateRefreshInterval(app.refreshInterval > 0 ? 0 : 1)
+                            Button(app.refreshInterval > 0 ? "Pause Auto-Refresh" : "Resume (5s)") {
+                                app.updateRefreshInterval(app.refreshInterval > 0 ? 0 : 5)
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -185,7 +185,7 @@ struct DashboardView: View {
             var tickCount = 0
             while !Task.isCancelled {
                 let interval = app.refreshInterval <= 0 ? 0 : max(1, app.refreshInterval)
-                if interval == 0 {
+                if interval == 0 || !NSApp.isActive {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     continue
                 }
@@ -1344,7 +1344,7 @@ struct DashboardView: View {
                                     Badge(text: "ZOMBIE", kind: .error)
                                 }
                             }
-                            Text("PID \(p.pid) · \(p.user)")
+                            Text(verbatim: "PID \(Formatters.digits(p.pid)) · \(p.user)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(STT.zinc500)
                                 .lineLimit(1)
@@ -1532,14 +1532,16 @@ struct DashboardView: View {
     }
 
     // MARK: - 8. Recent Activity Card
+    private var serverActivity: [ActivityItem] { app.activityForCurrentServer }
+
     private var recentActivityCard: some View {
         STTCard(padding: 0) {
             HStack {
                 Text("RECENT ACTIVITY").font(STT.monoXs).tracking(1).foregroundStyle(STT.zinc300)
                 Spacer()
-                if !app.activity.isEmpty {
+                if !serverActivity.isEmpty {
                     Button("Clear") {
-                        app.activity.removeAll()
+                        app.activity.removeAll { $0.serverKey == app.currentServerKey }
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(STT.zinc500)
@@ -1550,14 +1552,14 @@ struct DashboardView: View {
             .padding(.vertical, 12)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            if app.activity.isEmpty {
-                Text("Actions executed in this session will be recorded here.")
+            if serverActivity.isEmpty {
+                Text("Actions on this server will be recorded here.")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc600)
                     .padding(18)
             }
 
-            ForEach(app.activity.prefix(6)) { item in
+            ForEach(serverActivity.prefix(6)) { item in
                 HStack(spacing: 10) {
                     Circle().fill(item.status == .success ? STT.emerald : STT.red).frame(width: 6, height: 6)
                     Text(item.action).font(.system(size: 12)).foregroundStyle(STT.zinc300)
@@ -1707,7 +1709,7 @@ struct DashboardView: View {
             healthError = nil
 
             // Record history sparklines in AppState
-            app.recordHealthHistory(cpu: h.cpu, ram: h.ram)
+            app.recordHealthHistory(cpu: h.cpu, ram: h.ram, disk: h.disk, connections: h.connections)
         } catch {
             healthError = error.localizedDescription
         }

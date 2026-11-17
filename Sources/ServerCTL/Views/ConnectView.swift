@@ -9,6 +9,7 @@ struct ConnectView: View {
     @State private var isDraggingKey: Bool = false
     @State private var copiedSsh: Bool = false
     @State private var copiedResetTask: Task<Void, Never>? = nil
+    @State private var pendingRemove: SavedServer? = nil
 
     enum Field { case name, host, port, user, password, sudoPassword, keyPath }
 
@@ -30,6 +31,29 @@ struct ConnectView: View {
         }
         .onSubmit {
             Task { await app.connect() }
+        }
+        .onChange(of: app.host) { _, _ in app.connectError = "" }
+        .onChange(of: app.port) { _, _ in app.connectError = "" }
+        .onChange(of: app.username) { _, _ in app.connectError = "" }
+        .confirmationDialog(
+            "Remove saved server?",
+            isPresented: Binding(
+                get: { pendingRemove != nil },
+                set: { if !$0 { pendingRemove = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) {
+                if let server = pendingRemove {
+                    app.removeServer(server)
+                }
+                pendingRemove = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemove = nil }
+        } message: {
+            if let server = pendingRemove {
+                Text("\(server.displayName) will be removed from this Mac. The server itself is not changed.")
+            }
         }
     }
 
@@ -534,10 +558,12 @@ struct ConnectView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 3))
                     }
                 }
-                Text(server.subtitle)
+                Text(verbatim: server.subtitle)
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
                 Text(Formatters.relative(server.lastConnected))
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc600)
@@ -572,11 +598,13 @@ struct ConnectView: View {
             .help("Connect")
             .disabled(app.connecting)
             Button {
-                app.removeServer(server)
+                pendingRemove = server
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(STT.zinc600)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(STT.zinc500)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove")
@@ -597,7 +625,7 @@ struct ConnectView: View {
             Button("Connect") { Task { await app.connect(to: server) } }
             Button("Connect in New Window") { openWindow(value: WindowOpener.token(for: server.id)) }
             Divider()
-            Button("Remove", role: .destructive) { app.removeServer(server) }
+            Button("Remove", role: .destructive) { pendingRemove = server }
         }
     }
 }

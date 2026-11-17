@@ -250,10 +250,16 @@ struct FilesView: View {
             } else {
                 List(filteredEntries, selection: $selected) { item in
                     HStack {
-                        Image(systemName: item.isDirectory ? "folder.fill" : fileIcon(item.name))
+                        Image(systemName: item.isDirectory ? "folder.fill" : (item.linkTarget.isEmpty ? fileIcon(item.name) : "link"))
                             .foregroundStyle(item.isDirectory ? app.accent : STT.zinc400)
                             .frame(width: 16)
-                        Text(item.name).font(STT.mono).foregroundStyle(STT.zinc200).lineLimit(1)
+                        Text(verbatim: item.name).font(STT.mono).foregroundStyle(STT.zinc200).lineLimit(1)
+                        if !item.linkTarget.isEmpty {
+                            Text(verbatim: "→ \(item.linkTarget)")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc500)
+                                .lineLimit(1)
+                        }
                         Spacer()
                         Text(item.isDirectory ? "—" : Formatters.bytes(item.size))
                             .font(STT.monoSm).foregroundStyle(STT.zinc500)

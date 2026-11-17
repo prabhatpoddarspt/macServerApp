@@ -51,7 +51,7 @@ struct BackupPreferences: Codable {
     init(
         projectsRoot: String = "/var/www",
         terminalFontSize: Double = 13.0,
-        refreshInterval: Int = 1,
+        refreshInterval: Int = 5,
         defaultShell: String = "/bin/bash",
         autoScrollTerminal: Bool = true,
         host: String = "",
@@ -559,7 +559,7 @@ final class BackupManager: ObservableObject {
         let prefs = BackupPreferences(
             projectsRoot: UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www",
             terminalFontSize: UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize"),
-            refreshInterval: UserDefaults.standard.integer(forKey: "stt.refreshInterval") == 0 ? 1 : UserDefaults.standard.integer(forKey: "stt.refreshInterval"),
+            refreshInterval: UserDefaults.standard.integer(forKey: "stt.refreshInterval") == 0 ? 5 : UserDefaults.standard.integer(forKey: "stt.refreshInterval"),
             defaultShell: UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash",
             autoScrollTerminal: UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal"),
             host: UserDefaults.standard.string(forKey: "stt.host") ?? "",

@@ -342,13 +342,13 @@ struct TaskManagerView: View {
                 .frame(width: 220, alignment: .leading)
 
                 // PID
-                Text("\(proc.pid)")
+                Text(verbatim: Formatters.digits(proc.pid))
                     .font(STT.mono)
                     .foregroundStyle(STT.zinc300)
                     .frame(width: 75, alignment: .leading)
 
                 // PPID
-                Text("\(proc.ppid)")
+                Text(verbatim: Formatters.digits(proc.ppid))
                     .font(STT.mono)
                     .foregroundStyle(STT.zinc500)
                     .frame(width: 75, alignment: .leading)
@@ -580,7 +580,7 @@ struct TaskManagerView: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(p.name).font(STT.mono).foregroundStyle(STT.zinc100).lineLimit(1)
-                                    Text("PID \(p.pid) · \(p.command)").font(.system(size: 10)).foregroundStyle(STT.zinc500).lineLimit(1)
+                                    Text(verbatim: "PID \(Formatters.digits(p.pid)) · \(p.command)").font(.system(size: 10)).foregroundStyle(STT.zinc500).lineLimit(1)
                                 }
                                 Spacer()
                                 Text(String(format: "%.1f%%", p.cpu))
@@ -606,7 +606,7 @@ struct TaskManagerView: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(p.name).font(STT.mono).foregroundStyle(STT.zinc100).lineLimit(1)
-                                    Text("PID \(p.pid) · \(p.command)").font(.system(size: 10)).foregroundStyle(STT.zinc500).lineLimit(1)
+                                    Text(verbatim: "PID \(Formatters.digits(p.pid)) · \(p.command)").font(.system(size: 10)).foregroundStyle(STT.zinc500).lineLimit(1)
                                 }
                                 Spacer()
                                 Text(Formatters.bytes(p.rssBytes))
@@ -715,7 +715,7 @@ struct TaskManagerView: View {
                                                 .foregroundStyle(STT.red)
                                             Badge(text: "Zombie", kind: .error)
                                         }
-                                        Text("PID: \(z.pid) · Parent PID: \(z.ppid) · User: \(z.user)")
+                                        Text(verbatim: "PID: \(Formatters.digits(z.pid)) · Parent PID: \(Formatters.digits(z.ppid)) · User: \(z.user)")
                                             .font(STT.monoXs)
                                             .foregroundStyle(STT.zinc400)
                                         Text(z.command)
@@ -756,7 +756,7 @@ struct TaskManagerView: View {
                                         Text(p.name)
                                             .font(STT.mono)
                                             .foregroundStyle(STT.zinc100)
-                                        Text("PID \(p.pid) · \(p.command)")
+                                        Text(verbatim: "PID \(Formatters.digits(p.pid)) · \(p.command)")
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(STT.zinc500)
                                             .lineLimit(1)

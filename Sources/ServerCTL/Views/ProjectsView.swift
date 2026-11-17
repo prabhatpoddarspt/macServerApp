@@ -326,16 +326,16 @@ struct ProjectsView: View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
             STTStatCard(
                 title: "Total Projects",
-                value: "\(totalProjects)",
+                value: loading && entries.isEmpty ? "—" : "\(totalProjects)",
                 symbol: "shippingbox",
-                subtitle: "\(entries.count) items",
+                subtitle: loading && entries.isEmpty ? "Loading…" : "\(entries.count) items",
                 accentColor: STT.cyan
             )
             STTStatCard(
                 title: "Running Apps",
-                value: "\(runningCount)",
+                value: loading && entries.isEmpty ? "—" : "\(runningCount)",
                 symbol: "bolt.fill",
-                subtitle: runningCount > 0 ? "Active runtime" : "None active",
+                subtitle: loading && entries.isEmpty ? "Loading…" : (runningCount > 0 ? "Active runtime" : "None active"),
                 accentColor: runningCount > 0 ? STT.emerald : STT.zinc400
             )
             STTStatCard(
@@ -354,7 +354,7 @@ struct ProjectsView: View {
             )
             STTStatCard(
                 title: "Git Repositories",
-                value: "\(gitRepoCount)",
+                value: loading && entries.isEmpty ? "—" : "\(gitRepoCount)",
                 symbol: "arrow.triangle.pull",
                 subtitle: app.hasGitHubToken ? "Token active" : "Source controlled",
                 accentColor: app.hasGitHubToken ? STT.emerald : STT.cyan,

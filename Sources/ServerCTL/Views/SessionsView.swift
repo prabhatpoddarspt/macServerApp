@@ -478,7 +478,7 @@ struct SessionsView: View {
 
                         if !session.pid.isEmpty {
                             Text("·").foregroundStyle(STT.zinc700)
-                            Text("PID: \(session.pid)")
+                            Text(verbatim: "PID: \(session.pid)")
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.zinc500)
                         }

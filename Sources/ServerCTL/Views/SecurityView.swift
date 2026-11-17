@@ -119,7 +119,7 @@ struct ListeningPortsSection: View {
                 VStack(spacing: 6) {
                     ForEach(app.listeningPorts) { portInfo in
                         HStack(spacing: 12) {
-                            Text(":\(portInfo.port)")
+                            Text(verbatim: ":\(Formatters.digits(portInfo.port))")
                                 .font(STT.monoXs)
                                 .fontWeight(.bold)
                                 .foregroundStyle(STT.cyan)

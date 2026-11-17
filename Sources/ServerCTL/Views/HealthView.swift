@@ -41,10 +41,10 @@ struct HealthView: View {
                 VStack(spacing: 16) {
                     // System Stat Summaries
                     HStack(spacing: 12) {
-                        HealthMetricCard(title: "CPU Load", value: String(format: "%.1f%%", app.healthHistory.last?.cpu ?? 12.4), icon: "cpu", color: STT.cyan)
-                        HealthMetricCard(title: "RAM Usage", value: String(format: "%.1f%%", app.healthHistory.last?.ram ?? 44.2), icon: "memorychip", color: STT.emerald)
-                        HealthMetricCard(title: "Disk Usage", value: String(format: "%.1f%%", app.healthHistory.last?.disk ?? 61.8), icon: "internaldrive", color: STT.amber)
-                        HealthMetricCard(title: "Active Connections", value: "24", icon: "network", color: STT.violet)
+                        HealthMetricCard(title: "CPU Load", value: healthPercent(\.cpu), icon: "cpu", color: STT.cyan)
+                        HealthMetricCard(title: "RAM Usage", value: healthPercent(\.ram), icon: "memorychip", color: STT.emerald)
+                        HealthMetricCard(title: "Disk Usage", value: healthPercent(\.disk), icon: "internaldrive", color: STT.amber)
+                        HealthMetricCard(title: "Active Connections", value: healthConnections, icon: "network", color: STT.violet)
                     }
 
                     // Alert Threshold Rules Section
@@ -201,6 +201,16 @@ struct HealthView: View {
         .task {
             await app.checkUptimeTargets()
         }
+    }
+
+    private func healthPercent(_ key: KeyPath<HealthHistoryPoint, Double>) -> String {
+        guard let sample = app.healthHistory.last else { return "—" }
+        return String(format: "%.1f%%", sample[keyPath: key])
+    }
+
+    private var healthConnections: String {
+        guard let sample = app.healthHistory.last else { return "—" }
+        return Formatters.digits(sample.connections)
     }
 }
 

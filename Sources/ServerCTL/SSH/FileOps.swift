@@ -22,10 +22,23 @@ extension SSHSession {
                 st = os.lstat(p)
             except Exception:
                 continue
+            is_link = stat.S_ISLNK(st.st_mode)
+            is_dir = stat.S_ISDIR(st.st_mode)
+            link = ""
+            if is_link:
+                try:
+                    link = os.readlink(p)
+                except Exception:
+                    link = ""
+                try:
+                    is_dir = stat.S_ISDIR(os.stat(p).st_mode)
+                except Exception:
+                    is_dir = False
             entries.append({
                 "name": name,
                 "path": p,
-                "dir": stat.S_ISDIR(st.st_mode),
+                "dir": is_dir,
+                "link": link,
                 "size": st.st_size,
                 "mtime": int(st.st_mtime),
                 "mode": oct(st.st_mode)[-3:]
@@ -59,7 +72,8 @@ extension SSHSession {
                 isDirectory: (row["dir"] as? Bool) ?? false,
                 size: size,
                 modified: mtime > 0 ? Date(timeIntervalSince1970: TimeInterval(mtime)) : nil,
-                mode: String(describing: row["mode"] ?? "")
+                mode: String(describing: row["mode"] ?? ""),
+                linkTarget: String(describing: row["link"] ?? "")
             )
         }
     }
