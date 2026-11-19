@@ -4,10 +4,11 @@ import SwiftUI
 import AppKit
 
 enum TerminalJobPhase: String, Equatable {
-    case running, succeeded, failed, cancelled
+    case queued, running, succeeded, failed, cancelled
 
     var label: String {
         switch self {
+        case .queued: return "Queued"
         case .running: return "Running"
         case .succeeded: return "Succeeded"
         case .failed: return "Failed"
@@ -34,7 +35,7 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
     @Published var finishedAt: Date? = nil
 
     private var cancellables = Set<AnyCancellable>()
-    private var session: SSHSession?
+    private(set) var session: SSHSession?
 
     init(
         title: String,
@@ -44,6 +45,7 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
         kind: String = "job",
         command: String,
         logs: LogStreamController? = nil,
+        phase: TerminalJobPhase = .running,
         id: UUID = UUID()
     ) {
         self.id = id
@@ -56,7 +58,8 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
         let controller = logs ?? LogStreamController()
         self.logs = controller
         self.startedAt = Date()
-        self.statusMessage = "Running…"
+        self.phase = phase
+        self.statusMessage = phase == .queued ? "Queued…" : "Running…"
 
         // Subscribe to controller running state changes
         controller.$running
@@ -109,24 +112,28 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
     }
 
     var isRunning: Bool {
-        logs.running || phase == .running
+        phase == .running
+    }
+
+    var isQueued: Bool {
+        phase == .queued
     }
 
     var isSuccess: Bool {
-        if logs.running { return false }
+        if isRunning || isQueued { return false }
         if let code = logs.exitCode { return code == 0 }
         return phase == .succeeded
     }
 
     var isFailed: Bool {
-        if logs.running { return false }
+        if isRunning || isQueued { return false }
         if let code = logs.exitCode, code != 0 { return true }
         if logs.error != nil { return true }
         return phase == .failed
     }
 
     var isCancelled: Bool {
-        if logs.running { return false }
+        if isRunning || isQueued { return false }
         return logs.cancelled || phase == .cancelled
     }
 
@@ -156,6 +163,12 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
     }
 
     func cancel() {
+        if phase == .queued {
+            phase = .cancelled
+            statusMessage = "Cancelled"
+            finishedAt = Date()
+            return
+        }
         logs.stop(user: true)
         phase = .cancelled
         statusMessage = "Cancelled"
@@ -170,6 +183,7 @@ final class TerminalJobCenter: ObservableObject {
 
     private var jobCancellables = [UUID: AnyCancellable]()
     var onNotify: ((_ message: String, _ isError: Bool, _ project: String) -> Void)?
+    private var lastSession: SSHSession?
 
     init() {}
 
@@ -190,14 +204,31 @@ final class TerminalJobCenter: ObservableObject {
         jobs.filter { $0.isMinimized }
     }
 
+    var runningJobs: [BackgroundTerminalJob] {
+        jobs.filter { $0.isRunning }
+    }
+
+    var queuedJobs: [BackgroundTerminalJob] {
+        jobs.filter { $0.phase == .queued }
+    }
+
     var runningCount: Int {
-        jobs.filter { $0.isRunning }.count
+        runningJobs.count
+    }
+
+    var queuedCount: Int {
+        queuedJobs.count
     }
 
     var hasRunning: Bool {
-        jobs.contains { $0.isRunning }
+        !runningJobs.isEmpty
     }
 
+    var hasQueued: Bool {
+        !queuedJobs.isEmpty
+    }
+
+    @discardableResult
     func start(
         session: SSHSession,
         title: String,
@@ -207,20 +238,37 @@ final class TerminalJobCenter: ObservableObject {
         kind: String = "job",
         command: String
     ) -> BackgroundTerminalJob {
+        lastSession = session
         objectWillChange.send()
+
+        let alreadyRunning = hasRunning
         let job = BackgroundTerminalJob(
             title: title,
             project: project,
             projectPath: projectPath,
             pm2Target: pm2Target,
             kind: kind,
-            command: command
+            command: command,
+            phase: alreadyRunning ? .queued : .running
         )
         observe(job: job)
         jobs.append(job)
-        focusedJobID = job.id
-        job.isMinimized = false
 
+        if alreadyRunning {
+            job.isMinimized = true
+            let qPos = queuedCount
+            job.statusMessage = "Queued (#\(qPos))"
+            onNotify?("\(title) added to queue (#\(qPos))", false, project)
+        } else {
+            focusedJobID = job.id
+            job.isMinimized = false
+            startJobExecution(job, session: session)
+        }
+
+        return job
+    }
+
+    private func startJobExecution(_ job: BackgroundTerminalJob, session: SSHSession) {
         job.start(session: session) { [weak self] finishedJob in
             guard let self else { return }
             self.objectWillChange.send()
@@ -230,9 +278,26 @@ final class TerminalJobCenter: ObservableObject {
                 let codeStr = finishedJob.logs.exitCode != nil ? " (exit \(finishedJob.logs.exitCode!))" : ""
                 self.onNotify?("\(finishedJob.title) failed\(codeStr) for \(finishedJob.project)", true, finishedJob.project)
             }
+            self.processNextInQueue(session: session)
         }
+    }
 
-        return job
+    func processNextInQueue(session: SSHSession? = nil) {
+        guard !hasRunning else { return }
+        guard let nextJob = jobs.first(where: { $0.phase == .queued }) else { return }
+        guard let sess = session ?? lastSession else { return }
+
+        objectWillChange.send()
+        updateQueuePositions()
+        onNotify?("Starting queued \(nextJob.title) for \(nextJob.project)...", false, nextJob.project)
+        startJobExecution(nextJob, session: sess)
+    }
+
+    private func updateQueuePositions() {
+        let queued = queuedJobs
+        for (idx, qJob) in queued.enumerated() {
+            qJob.statusMessage = "Queued (#\(idx + 1))"
+        }
     }
 
     func minimize(_ job: BackgroundTerminalJob) {
@@ -251,7 +316,8 @@ final class TerminalJobCenter: ObservableObject {
 
     func dismiss(_ job: BackgroundTerminalJob) {
         objectWillChange.send()
-        if job.isRunning {
+        let wasRunning = job.isRunning
+        if job.isRunning || job.isQueued {
             job.cancel()
         }
         jobCancellables.removeValue(forKey: job.id)
@@ -259,20 +325,59 @@ final class TerminalJobCenter: ObservableObject {
         if focusedJobID == job.id {
             focusedJobID = nil
         }
+        updateQueuePositions()
+        if wasRunning {
+            processNextInQueue()
+        }
     }
 
     func cancel(_ job: BackgroundTerminalJob) {
         objectWillChange.send()
+        let wasRunning = job.isRunning
         job.cancel()
+        updateQueuePositions()
+        if wasRunning {
+            processNextInQueue()
+        }
+    }
+
+    func clearQueue() {
+        objectWillChange.send()
+        for job in queuedJobs {
+            job.cancel()
+            jobCancellables.removeValue(forKey: job.id)
+        }
+        jobs.removeAll { $0.phase == .cancelled }
+        updateQueuePositions()
     }
 
     func isBusy(project: String) -> Bool {
+        jobs.contains { $0.project == project && ($0.isRunning || $0.phase == .queued) }
+    }
+
+    func isQueued(project: String) -> Bool {
+        jobs.contains { $0.project == project && $0.phase == .queued }
+    }
+
+    func isRunning(project: String) -> Bool {
         jobs.contains { $0.project == project && $0.isRunning }
+    }
+
+    func queuePosition(project: String) -> Int? {
+        let queued = queuedJobs
+        guard let idx = queued.firstIndex(where: { $0.project == project }) else { return nil }
+        return idx + 1
+    }
+
+    func queuePosition(for job: BackgroundTerminalJob) -> Int? {
+        let queued = queuedJobs
+        guard let idx = queued.firstIndex(where: { $0.id == job.id }) else { return nil }
+        return idx + 1
     }
 
     func clear() {
         objectWillChange.send()
-        for job in jobs where job.isRunning {
+        for job in jobs where (job.isRunning || job.isQueued) {
             job.cancel()
         }
         jobCancellables.removeAll()
@@ -292,15 +397,38 @@ struct FloatingTerminalJobDock: View {
         let minimized = terminalJobs.minimizedJobs
         if !minimized.isEmpty {
             VStack(alignment: .trailing, spacing: 8) {
-                if minimized.count > 1 {
+                if minimized.count > 1 || terminalJobs.hasQueued {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(terminalJobs.hasRunning ? STT.cyan : STT.zinc500)
+                            .fill(terminalJobs.hasRunning ? STT.cyan : (terminalJobs.hasQueued ? STT.amber : STT.zinc500))
                             .frame(width: 6, height: 6)
-                        Text("\(minimized.count) active tasks")
+
+                        let running = terminalJobs.runningCount
+                        let queued = terminalJobs.queuedCount
+                        let label: String = {
+                            if running > 0 && queued > 0 {
+                                return "\(running) running · \(queued) in queue"
+                            } else if queued > 0 {
+                                return "\(queued) in queue"
+                            } else {
+                                return "\(minimized.count) active tasks"
+                            }
+                        }()
+
+                        Text(label)
                             .font(STT.monoXs)
                             .foregroundStyle(STT.zinc400)
                         Spacer()
+                        if terminalJobs.hasQueued {
+                            Button("Clear Queue") {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    terminalJobs.clearQueue()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.amber)
+                        }
                         Button("Dismiss All") {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 for job in minimized {
@@ -356,6 +484,7 @@ struct FloatingJobPill: View {
 
     private var statusBorderColor: Color {
         if job.isRunning { return STT.cyan.opacity(0.65) }
+        if job.isQueued { return STT.amber.opacity(0.7) }
         if job.isSuccess { return STT.emerald.opacity(0.7) }
         if job.isFailed { return STT.red.opacity(0.75) }
         return STT.border
@@ -363,6 +492,7 @@ struct FloatingJobPill: View {
 
     private var statusGlowColor: Color {
         if job.isRunning { return STT.cyan.opacity(0.25) }
+        if job.isQueued { return STT.amber.opacity(0.25) }
         if job.isSuccess { return STT.emerald.opacity(0.3) }
         if job.isFailed { return STT.red.opacity(0.35) }
         return Color.clear
@@ -373,12 +503,17 @@ struct FloatingJobPill: View {
             // Main clickable restore area
             Button(action: onRestore) {
                 HStack(spacing: 10) {
-                    // Status Icon: Spinner when running, Green checkmark when success, Red danger icon when failed
+                    // Status Icon: Spinner when running, Clock when queued, Green checkmark when success, Red danger icon when failed
                     ZStack {
                         if job.isRunning {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(STT.cyan)
+                        } else if job.isQueued {
+                            Image(systemName: "clock.badge.checkmark")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(STT.amber)
+                                .shadow(color: STT.amber.opacity(0.7), radius: 3)
                         } else if job.isSuccess {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 18, weight: .bold))
@@ -405,13 +540,23 @@ struct FloatingJobPill: View {
                                 .foregroundStyle(STT.zinc100)
                                 .lineLimit(1)
 
-                            Text(job.kind.uppercased())
-                                .font(STT.monoXs)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(STT.zinc800)
-                                .foregroundStyle(STT.zinc400)
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                            if job.isQueued {
+                                Text("QUEUED")
+                                    .font(STT.monoXs)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(STT.amber.opacity(0.18))
+                                    .foregroundStyle(STT.amber)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                            } else {
+                                Text(job.kind.uppercased())
+                                    .font(STT.monoXs)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(STT.zinc800)
+                                    .foregroundStyle(STT.zinc400)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                            }
                         }
 
                         HStack(spacing: 4) {
@@ -419,6 +564,11 @@ struct FloatingJobPill: View {
                                 Text(job.logs.lines.isEmpty ? "Running…" : "\(job.logs.lines.count) lines")
                                     .font(.system(size: 11))
                                     .foregroundStyle(STT.cyan)
+                            } else if job.isQueued {
+                                Text(job.statusMessage.isEmpty ? "In Queue" : job.statusMessage)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(STT.amber)
+                                    .lineLimit(1)
                             } else if job.isSuccess {
                                 Text("Succeeded · \(job.title)")
                                     .font(.system(size: 11, weight: .medium))
@@ -459,7 +609,7 @@ struct FloatingJobPill: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Dismiss floating task")
+            .help(job.isQueued ? "Cancel queued task" : "Dismiss floating task")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -478,7 +628,7 @@ struct FloatingJobPill: View {
         .scaleEffect(isHovered ? 1.02 : 1.0)
         .animation(.easeInOut(duration: 0.15), value: isHovered)
         .onHover { isHovered = $0 }
-        .help("Click to restore terminal window")
+        .help(job.isQueued ? "Waiting in queue (click to view details)" : "Click to restore terminal window")
     }
 }
 

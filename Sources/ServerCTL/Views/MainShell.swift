@@ -66,6 +66,11 @@ struct MainShell: View {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 terminalJobs.dismiss(job)
                             }
+                        },
+                        onMinimize: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                terminalJobs.minimize(job)
+                            }
                         }
                     )
                     .padding(12)

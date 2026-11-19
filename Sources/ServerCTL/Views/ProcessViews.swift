@@ -7,7 +7,7 @@ struct PM2View: View {
     @State private var processes: [PM2Process] = []
     @State private var error: String?
     @State private var loading = true
-    @State private var busy: String?
+    @State private var busyOps: Set<String> = []
     @State private var logSource = ""
     @State private var logMode = "all" // "all", "err", "out"
     @State private var showLogs = false
@@ -94,6 +94,18 @@ struct PM2View: View {
         return items
     }
 
+    private func isBusy(_ key: String) -> Bool {
+        busyOps.contains(key)
+    }
+
+    private func setBusy(_ key: String, _ busy: Bool) {
+        if busy {
+            busyOps.insert(key)
+        } else {
+            busyOps.remove(key)
+        }
+    }
+
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
@@ -128,6 +140,8 @@ struct PM2View: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         crashLoopBanner
+
+                        deploymentQueueBanner
 
                         statsOverviewGrid
 
@@ -440,10 +454,133 @@ struct PM2View: View {
         }
         .onChange(of: terminalJobs.runningCount) { oldCount, newCount in
             if newCount < oldCount {
-                busy = nil
                 Task { await load() }
             }
         }
+    }
+
+    private var deploymentQueueBanner: some View {
+        let running = terminalJobs.runningJobs.filter { $0.kind == "deploy" || $0.pm2Target != nil }
+        let queued = terminalJobs.queuedJobs.filter { $0.kind == "deploy" || $0.pm2Target != nil }
+
+        guard !running.isEmpty || !queued.isEmpty else { return AnyView(EmptyView()) }
+
+        return AnyView(
+            HStack(spacing: 12) {
+                // Running task indicator
+                if let active = running.first {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(STT.cyan)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text("DEPLOYING")
+                                    .font(STT.monoXs)
+                                    .fontWeight(.bold)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(STT.cyan.opacity(0.18))
+                                    .foregroundStyle(STT.cyan)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                                Text(active.project)
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(STT.zinc100)
+                            }
+                            Text(active.logs.lines.isEmpty ? "Building & installing…" : "\(active.logs.lines.count) log lines")
+                                .font(.system(size: 11))
+                                .foregroundStyle(STT.zinc400)
+                        }
+
+                        Button {
+                            terminalJobs.restore(active)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "terminal.fill")
+                                Text("View")
+                            }
+                            .font(STT.monoXs)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(STT.zinc800)
+                            .foregroundStyle(STT.cyan)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .help("View live deploy terminal")
+                    }
+                }
+
+                if !running.isEmpty && !queued.isEmpty {
+                    STT.border.frame(width: 1, height: 24)
+                }
+
+                // Queued tasks indicator
+                if !queued.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(STT.amber)
+
+                        Text("QUEUE (\(queued.count)):")
+                            .font(STT.monoXs)
+                            .fontWeight(.bold)
+                            .foregroundStyle(STT.amber)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(queued.enumerated()), id: \.element.id) { idx, qJob in
+                                    HStack(spacing: 4) {
+                                        Text("#\(idx + 1) \(qJob.project)")
+                                            .font(STT.monoXs)
+                                            .foregroundStyle(STT.zinc200)
+
+                                        Button {
+                                            terminalJobs.dismiss(qJob)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 8, weight: .bold))
+                                                .foregroundStyle(STT.zinc500)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Remove \(qJob.project) from queue")
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(STT.zinc800)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.amber.opacity(0.3), lineWidth: 1))
+                                }
+                            }
+                        }
+
+                        Button {
+                            terminalJobs.clearQueue()
+                        } label: {
+                            Text("Clear Queue")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Cancel all queued deployments")
+                    }
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(red: 20 / 255, green: 20 / 255, blue: 26 / 255))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(!queued.isEmpty ? STT.amber.opacity(0.35) : STT.cyan.opacity(0.35), lineWidth: 1)
+            )
+        )
     }
 
     private var crashLoopBanner: some View {
@@ -689,18 +826,57 @@ struct PM2View: View {
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
 
+                        let isDeploying = terminalJobs.isRunning(project: p.name)
+                        let isQueued = terminalJobs.isQueued(project: p.name)
+                        let isDeployBusy = isDeploying || isQueued
+                        let qPos = terminalJobs.queuePosition(project: p.name)
+
                         // 1. Open project in Projects tab
-                        iconBtn("folder", busy == "\(p.name)-open", help: "Open project in Projects tab") {
+                        iconBtn("folder", isBusy("\(p.name)-open"), help: "Open project in Projects tab") {
                             openProjectFor(p)
                         }
 
                         // 2. Deploy project
-                        iconBtn(
-                            "bolt.fill",
-                            busy == "\(p.name)-deploy" || terminalJobs.isBusy(project: p.name),
-                            help: "Deploy project"
-                        ) {
-                            deployPM2Process(p)
+                        if isDeploying {
+                            iconBtn(
+                                "bolt.fill",
+                                true,
+                                disabled: true,
+                                help: "Deploying \(p.name)..."
+                            ) {}
+                        } else if isQueued {
+                            Button {
+                                if let pos = qPos {
+                                    app.showToast("\(p.name) is #\(pos) in deployment queue")
+                                }
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 9, weight: .bold))
+                                    if let pos = qPos {
+                                        Text("#\(pos)")
+                                            .font(STT.monoXs)
+                                            .fontWeight(.bold)
+                                    }
+                                }
+                                .frame(height: 22)
+                                .padding(.horizontal, 4)
+                                .background(STT.amber.opacity(0.18))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.amber.opacity(0.4), lineWidth: 1))
+                                .foregroundStyle(STT.amber)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Queued \(qPos.map { "(#\($0))" } ?? "") - Waiting for previous deployment to finish")
+                        } else {
+                            iconBtn(
+                                "bolt.fill",
+                                false,
+                                disabled: false,
+                                help: terminalJobs.hasRunning ? "Queue deployment for \(p.name)" : "Deploy project"
+                            ) {
+                                deployPM2Process(p)
+                            }
                         }
 
                         // 3. Logs
@@ -709,23 +885,39 @@ struct PM2View: View {
                         }
 
                         // 4. Restart
-                        iconBtn("arrow.clockwise", busy == "\(p.name)-restart", help: "Restart process") {
+                        iconBtn(
+                            "arrow.clockwise",
+                            isBusy("\(p.name)-restart"),
+                            disabled: isDeployBusy || isBusy("\(p.name)-restart"),
+                            help: isDeployBusy ? "Cannot restart while deployment is in progress/queued" : "Restart process"
+                        ) {
                             Task { await act(p.name, "restart") }
                         }
 
                         // 5. Stop or Start
                         if p.status != "online" {
-                            iconBtn("play.fill", busy == "\(p.name)-start", help: "Start process") {
+                            iconBtn(
+                                "play.fill",
+                                isBusy("\(p.name)-start"),
+                                disabled: isDeployBusy || isBusy("\(p.name)-start"),
+                                help: isDeployBusy ? "Cannot start while deployment is in progress/queued" : "Start process"
+                            ) {
                                 Task { await act(p.name, "start") }
                             }
                         } else {
-                            iconBtn("stop.fill", busy == "\(p.name)-stop", help: "Stop process") {
+                            iconBtn(
+                                "stop.fill",
+                                isBusy("\(p.name)-stop"),
+                                disabled: isDeployBusy || isBusy("\(p.name)-stop"),
+                                help: isDeployBusy ? "Cannot stop while deployment is in progress/queued" : "Stop process"
+                            ) {
                                 Task { await act(p.name, "stop") }
                             }
                         }
 
                         // 6. More features menu replacing delete
                         pm2RowMenu(p)
+                            .disabled(isDeployBusy)
                     }
                     .frame(width: 176, alignment: .trailing)
                 }
@@ -766,9 +958,9 @@ struct PM2View: View {
 
     private func openProjectFor(_ p: PM2Process) {
         let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
-        busy = "\(p.name)-open"
+        setBusy("\(p.name)-open", true)
         Task {
-            defer { busy = nil }
+            defer { setBusy("\(p.name)-open", false) }
             let entry = (try? await app.session.inspectProject(path: path)) ?? ProjectEntry(
                 id: p.name,
                 name: p.name,
@@ -840,6 +1032,16 @@ struct PM2View: View {
     }
 
     private func deployPM2Process(_ p: PM2Process) {
+        if terminalJobs.isBusy(project: p.name) {
+            if terminalJobs.isQueued(project: p.name) {
+                if let pos = terminalJobs.queuePosition(project: p.name) {
+                    app.showToast("\(p.name) is already #\(pos) in queue")
+                }
+            } else {
+                app.showToast("Deployment for \(p.name) is already running")
+            }
+            return
+        }
         let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
         let cmd = app.session.deployCommand(
             path: path,
@@ -847,7 +1049,7 @@ struct PM2View: View {
             pm2Target: p.name,
             githubToken: app.githubToken
         )
-        _ = terminalJobs.start(
+        let job = terminalJobs.start(
             session: app.session,
             title: "Deploy \(p.name)",
             project: p.name,
@@ -856,7 +1058,15 @@ struct PM2View: View {
             kind: "deploy",
             command: cmd
         )
-        busy = "\(p.name)-deploy"
+        if job.isQueued {
+            if let pos = terminalJobs.queuePosition(project: p.name) {
+                app.showToast("Deploy \(p.name) queued (#\(pos))")
+            } else {
+                app.showToast("Deploy \(p.name) added to queue")
+            }
+        } else {
+            app.showToast("Deploying \(p.name)...")
+        }
     }
 
     private func pm2RowMenu(_ p: PM2Process) -> some View {
@@ -916,7 +1126,13 @@ struct PM2View: View {
         .help("More actions")
     }
 
-    private func iconBtn(_ symbol: String, _ loading: Bool, help: String? = nil, action: @escaping () -> Void) -> some View {
+    private func iconBtn(
+        _ symbol: String,
+        _ loading: Bool,
+        disabled: Bool = false,
+        help: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Group {
                 if loading { ProgressView().controlSize(.mini) }
@@ -928,7 +1144,7 @@ struct PM2View: View {
             .foregroundStyle(symbol == "trash" ? STT.red.opacity(0.85) : STT.zinc300)
         }
         .buttonStyle(.plain)
-        .disabled(busy != nil && symbol != "doc.text" && symbol != "speedometer")
+        .disabled(disabled || loading)
         .help(help ?? "")
     }
 
@@ -940,8 +1156,9 @@ struct PM2View: View {
     }
 
     private func scaleProcess(_ target: String, _ instances: String) async {
-        busy = "\(target)-scale"
-        defer { busy = nil }
+        let key = "\(target)-scale"
+        setBusy(key, true)
+        defer { setBusy(key, false) }
         do {
             _ = try await app.session.pm2Scale(target: target, instances: instances)
             app.log("PM2 scale \(target) \(instances)")
@@ -954,8 +1171,9 @@ struct PM2View: View {
     }
 
     private func setMaxMemProcess(_ target: String, _ limit: String) async {
-        busy = "\(target)-maxmem"
-        defer { busy = nil }
+        let key = "\(target)-maxmem"
+        setBusy(key, true)
+        defer { setBusy(key, false) }
         do {
             _ = try await app.session.pm2SetMaxMemory(target: target, limit: limit)
             app.log("PM2 max memory limit \(target) \(limit)")
@@ -1025,8 +1243,9 @@ struct PM2View: View {
     }
 
     private func act(_ target: String, _ action: String) async {
-        busy = "\(target)-\(action)"
-        defer { busy = nil }
+        let key = "\(target)-\(action)"
+        setBusy(key, true)
+        defer { setBusy(key, false) }
         do {
             _ = try await app.session.pm2Action(target: target, action: action)
             app.log("PM2 \(action) \(target)")

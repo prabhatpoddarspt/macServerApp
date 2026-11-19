@@ -509,7 +509,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectCardView(
                         entry: entry,
-                        busy: busy ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
+                        busy: (busy?.hasPrefix(entry.id) == true ? busy : nil) ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-\(terminalJobs.isQueued(project: entry.name) ? "queued" : "deploy")" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -559,7 +559,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectListRowView(
                         entry: entry,
-                        busy: busy ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
+                        busy: (busy?.hasPrefix(entry.id) == true ? busy : nil) ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-\(terminalJobs.isQueued(project: entry.name) ? "queued" : "deploy")" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -1000,18 +1000,25 @@ struct ProjectCardView: View {
                     HStack(spacing: 5) {
                         if busy == "\(entry.id)-deploy" {
                             ProgressView().controlSize(.small)
+                            Text("Deploying…")
+                                .font(.system(size: 11, weight: .bold))
+                        } else if busy == "\(entry.id)-queued" {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("Queued")
+                                .font(.system(size: 11, weight: .bold))
                         } else {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 11, weight: .semibold))
+                            Text("Deploy")
+                                .font(.system(size: 11, weight: .bold))
                         }
-                        Text("Deploy")
-                            .font(.system(size: 11, weight: .bold))
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 28)
-                    .foregroundStyle(STT.cyan)
-                    .background(STT.cyan.opacity(0.12))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.4), lineWidth: 1))
+                    .foregroundStyle(busy == "\(entry.id)-queued" ? STT.amber : STT.cyan)
+                    .background((busy == "\(entry.id)-queued" ? STT.amber : STT.cyan).opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke((busy == "\(entry.id)-queued" ? STT.amber : STT.cyan).opacity(0.4), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
@@ -1419,18 +1426,25 @@ struct ProjectListRowView: View {
                     HStack(spacing: 4) {
                         if busy == "\(entry.id)-deploy" {
                             ProgressView().controlSize(.small)
+                            Text("Deploying…")
+                                .font(.system(size: 11, weight: .bold))
+                        } else if busy == "\(entry.id)-queued" {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Queued")
+                                .font(.system(size: 11, weight: .bold))
                         } else {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 10, weight: .semibold))
+                            Text("Deploy")
+                                .font(.system(size: 11, weight: .bold))
                         }
-                        Text("Deploy")
-                            .font(.system(size: 11, weight: .bold))
                     }
                     .padding(.horizontal, 9)
                     .frame(height: 26)
-                    .foregroundStyle(STT.cyan)
-                    .background(STT.cyan.opacity(0.12))
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.cyan.opacity(0.4), lineWidth: 1))
+                    .foregroundStyle(busy == "\(entry.id)-queued" ? STT.amber : STT.cyan)
+                    .background((busy == "\(entry.id)-queued" ? STT.amber : STT.cyan).opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke((busy == "\(entry.id)-queued" ? STT.amber : STT.cyan).opacity(0.4), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)

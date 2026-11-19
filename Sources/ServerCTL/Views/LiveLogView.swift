@@ -907,6 +907,10 @@ struct JobTerminalPane: View {
                 // Right: Essential actions only
                 HStack(spacing: 8) {
                     if controller.running {
+                        if let onMinimize {
+                            STTButton(title: "Minimize", symbol: "arrow.down.right.and.arrow.up.left", kind: .outline, action: onMinimize)
+                                .help("Minimize to floating dock (continues running)")
+                        }
                         STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
                     } else {
                         if resolutionMode == .manual {
