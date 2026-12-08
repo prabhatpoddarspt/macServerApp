@@ -134,9 +134,10 @@ struct ProjectsView: View {
 
             if showAdd {
                 STTModal(
-                    title: "Add project",
-                    width: 560,
-                    height: 540,
+                    title: "Create project",
+                    subtitle: "Clone, configure .env, build/run, and attach Nginx & SSL",
+                    width: 700,
+                    height: 640,
                     onClose: { showAdd = false }
                 ) {
                     AddProjectWizard(
@@ -711,19 +712,16 @@ struct ProjectsView: View {
 
     private func startCreate(_ plan: AddProjectPlan) {
         showAdd = false
-        let command = app.session.cloneProjectCommand(
-            parent: plan.parent,
-            folder: plan.folder,
-            url: plan.url,
-            githubToken: plan.token,
-            envContent: plan.envText,
-            runtime: plan.runtime.rawValue,
-            projectId: plan.projectId,
-            pm2Name: plan.pm2Name,
-            pm2Start: plan.pm2Start
-        )
+        let command = app.session.createProjectCommand(plan: plan)
         let createdPath = "\(plan.parent)/\(plan.folder)"
-        startCommand(title: "Add project", project: plan.folder, projectPath: createdPath, kind: .create, command: command, pm2Target: plan.pm2Name)
+        startCommand(
+            title: "Create project",
+            project: plan.folder,
+            projectPath: createdPath,
+            kind: .create,
+            command: command,
+            pm2Target: plan.runtime == .pm2 ? plan.pm2Name : nil
+        )
         busy = "create-\(plan.folder)"
     }
 

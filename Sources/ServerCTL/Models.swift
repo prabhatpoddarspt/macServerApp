@@ -980,11 +980,14 @@ struct ProjectEntry: Identifiable, Hashable {
     }
 
     var needsPm2: Bool {
+        if type == "static" || type == "docker" { return false }
         let s = stack.lowercased()
         return s == "next" || s == "node" || s == "nestjs" || type == "pm2"
     }
 
     var deployLabel: String {
+        if type == "static" { return "Deploy (pull → build)" }
+        if type == "docker" { return "Deploy (pull)" }
         switch stack.lowercased() {
         case "react": return "Deploy (pull → build)"
         case "next": return "Deploy (pull → build → pm2)"
@@ -994,6 +997,8 @@ struct ProjectEntry: Identifiable, Hashable {
     }
 
     var pipelineHint: String {
+        if type == "static" { return "Pipeline: git pull → npm i (if deps change) → npm run build" }
+        if type == "docker" { return "Pipeline: git pull (containers managed separately)" }
         switch stack.lowercased() {
         case "react": return "Pipeline: git pull → npm i (if deps change) → npm run build"
         case "next": return "Pipeline: git pull → npm i (if deps change) → npm run build → pm2 restart"
@@ -1050,15 +1055,21 @@ struct ProjectEntry: Identifiable, Hashable {
                 } else if hit.uptime > 0 {
                     pm2StartedAt = Date().addingTimeInterval(-hit.uptime / 1000)
                 }
-                if type != "docker" { type = "pm2" }
+                if type != "docker" && type != "static" { type = "pm2" }
                 return
             } else {
                 // Target is configured but process is not running or not in pm2 list
                 pm2Name = t
-                if type != "docker" { type = "pm2" }
+                if type != "docker" && type != "static" { type = "pm2" }
                 if status == "unknown" { status = "stopped" }
                 return
             }
+        }
+
+        // Static sites do not use PM2/Docker runtime matching
+        if type == "static" {
+            if status == "unknown" { status = "running" }
+            return
         }
 
         // 2. Auto-detect PM2 process by exact cwd or matching name only if no pm2Target was assigned
@@ -1637,6 +1648,14 @@ struct SSLCertInfo: Identifiable, Hashable {
 
     var isExpired: Bool { daysRemaining <= 0 }
     var isWarning: Bool { daysRemaining > 0 && daysRemaining <= 14 }
+}
+
+struct ServerSSLCertPair: Identifiable, Hashable {
+    var id: String { "\(domain)|\(certPath)" }
+    var domain: String
+    var source: String // "letsencrypt" | "nginx"
+    var certPath: String
+    var keyPath: String
 }
 
 // MARK: - Active Sessions & Login Audit Models

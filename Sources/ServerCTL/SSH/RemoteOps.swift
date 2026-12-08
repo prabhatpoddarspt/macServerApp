@@ -2185,6 +2185,74 @@ PY
         return msg
     }
 
+    func fetchWebStackStatus() async -> (nginxInstalled: Bool, nginxRunning: Bool, certbotInstalled: Bool) {
+        let script = """
+        NGINX_INST=0
+        NGINX_RUN=0
+        CERT_INST=0
+        command -v nginx >/dev/null 2>&1 && NGINX_INST=1
+        pgrep -x nginx >/dev/null 2>&1 && NGINX_RUN=1
+        command -v certbot >/dev/null 2>&1 && CERT_INST=1
+        echo "NGINX=$NGINX_INST:$NGINX_RUN:$CERT_INST"
+        """
+        let res = await execAllowFail(script, timeout: 8)
+        let line = res.stdout.split(separator: "\n").first(where: { $0.hasPrefix("NGINX=") }).map(String.init) ?? ""
+        let parts = line.replacingOccurrences(of: "NGINX=", with: "").split(separator: ":").map(String.init)
+        guard parts.count == 3 else { return (false, false, false) }
+        return (parts[0] == "1", parts[1] == "1", parts[2] == "1")
+    }
+
+    func fetchServerSSLCerts() async -> [ServerSSLCertPair] {
+        let script = """
+        python3 - <<'PY' 2>/dev/null || sudo -n python3 - <<'PY' 2>/dev/null
+        import os, json
+        certs = []
+        le_root = "/etc/letsencrypt/live"
+        if os.path.isdir(le_root):
+            try:
+                for d in sorted(os.listdir(le_root)):
+                    dp = os.path.join(le_root, d)
+                    if not os.path.isdir(dp):
+                        continue
+                    cert = os.path.join(dp, "fullchain.pem")
+                    key = os.path.join(dp, "privkey.pem")
+                    if os.path.exists(cert) and os.path.exists(key):
+                        certs.append({"domain": d, "source": "letsencrypt", "certPath": cert, "keyPath": key})
+            except Exception:
+                pass
+        ssl_root = "/etc/nginx/ssl"
+        if os.path.isdir(ssl_root):
+            try:
+                for root, dirs, files in os.walk(ssl_root):
+                    cert_f = next((f for f in ("fullchain.pem", "cert.pem", "certificate.pem", "server.crt", "origin.pem") if f in files), None)
+                    key_f = next((f for f in ("privkey.pem", "key.pem", "private.key", "server.key", "origin.key") if f in files), None)
+                    if not cert_f:
+                        cert_f = next((f for f in files if f.endswith(".crt") or f.endswith(".pem") and "key" not in f.lower()), None)
+                    if not key_f:
+                        key_f = next((f for f in files if f.endswith(".key") or ("key" in f.lower() and f.endswith(".pem"))), None)
+                    if cert_f and key_f:
+                        dom = os.path.basename(root) if root != ssl_root else cert_f
+                        certs.append({"domain": dom, "source": "nginx", "certPath": os.path.join(root, cert_f), "keyPath": os.path.join(root, key_f)})
+            except Exception:
+                pass
+        print(json.dumps(certs))
+        PY
+        """
+        let res = await execAllowFail(script, timeout: 10)
+        guard let line = res.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") }),
+              let data = String(line).data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { row in
+            guard let dom = row["domain"] as? String,
+                  let cert = row["certPath"] as? String,
+                  let key = row["keyPath"] as? String else { return nil }
+            let src = (row["source"] as? String) ?? "nginx"
+            return ServerSSLCertPair(domain: dom, source: src, certPath: cert, keyPath: key)
+        }
+    }
+
     func fetchNginxLogs(lines: Int = 100) async throws -> (access: String, error: String) {
         let script = """
         echo "===ACCESS==="
@@ -2304,7 +2372,7 @@ PY
                 branch = git(["rev-parse","--abbrev-ref","HEAD"], p) if is_git else ""
                 remote = git(["config","--get","remote.origin.url"], p) if is_git else ""
                 stack, typ = detect_stack(p)
-                if settings.get("runtime") in ("pm2","docker"):
+                if settings.get("runtime") in ("pm2","docker","static"):
                     typ = settings["runtime"]
                 pm2_target = settings.get("pm2Target") or ""
                 updated_at = git(["log","-1","--format=%cI"], p) if is_git else settings.get("updatedAt") or ""
@@ -2405,6 +2473,14 @@ try:
 except Exception:
     pass
 settings = dict(SETTINGS.get(name) or {})
+stt_file = os.path.join(p, ".stt-project.json")
+if os.path.isfile(stt_file):
+    try:
+        settings.update(json.load(open(stt_file)) or {})
+    except Exception:
+        pass
+if settings.get("runtime") in ("pm2","docker","static"):
+    typ = settings["runtime"]
 pm2_target = settings.get("pm2Target") or ""
 storage_bytes = 0
 try:
@@ -3083,10 +3159,12 @@ PY
         if rt == "docker" {
             script.appendBash("""
             echo "== runtime: docker =="
+            DOCKER_NAME=$(printf '%s' "$FOLDER" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')
+            [ -z "$DOCKER_NAME" ] && DOCKER_NAME="app"
             if [ -f docker-compose.yml ] || [ -f docker-compose.yaml ] || [ -f compose.yml ] || [ -f compose.yaml ]; then
               echo "== docker compose up =="
               if command -v docker >/dev/null 2>&1; then
-                run_live docker compose -p '$folderSafe' up -d --build 2>&1 || run_live docker-compose -p '$folderSafe' up -d --build 2>&1
+                run_live docker compose -p "$DOCKER_NAME" up -d --build 2>&1 || run_live docker-compose -p "$DOCKER_NAME" up -d --build 2>&1
                 ST=$?
                 [ $ST -eq 0 ] || exit $ST
               else
@@ -3095,13 +3173,13 @@ PY
               fi
             elif [ -f Dockerfile ]; then
               echo "== docker build =="
-              run_live docker build -t '$folderSafe' .
+              run_live docker build -t "$DOCKER_NAME" .
               ST=$?
               [ $ST -eq 0 ] || exit $ST
               echo "== docker run =="
               ENVFILE=""
               [ -f .env ] && ENVFILE="--env-file .env"
-              run_live docker run -d --name '$folderSafe' --restart unless-stopped $ENVFILE '$folderSafe'
+              run_live docker run -d --name "$DOCKER_NAME" --restart unless-stopped $ENVFILE "$DOCKER_NAME"
               ST=$?
               [ $ST -eq 0 ] || exit $ST
             else
@@ -3203,6 +3281,636 @@ PY
         echo DONE
         """)
         return script
+    }
+
+    func createProjectCommand(plan: AddProjectPlan) -> String {
+        let parentSafe = plan.parent.replacingOccurrences(of: "'", with: "'\\''")
+        let folderSafe = plan.folder.replacingOccurrences(of: "'", with: "'\\''")
+        let urlSafe = plan.url.replacingOccurrences(of: "'", with: "'\\''")
+        let branchRaw = plan.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branchSafe = branchRaw.replacingOccurrences(of: "'", with: "'\\''")
+        let idSafe = plan.projectId.replacingOccurrences(of: "'", with: "'\\''")
+        let rt = plan.runtime.rawValue // "pm2", "docker", "static"
+
+        let pm2NameSafe = (plan.pm2Name.isEmpty ? plan.folder : plan.pm2Name)
+            .replacingOccurrences(of: "'", with: "'\\''")
+        let startRaw = plan.pm2Start.trimmingCharacters(in: .whitespacesAndNewlines)
+        let startSafe = startRaw.range(of: #"[;&|`$<>\\]"#, options: .regularExpression) == nil
+            ? startRaw.replacingOccurrences(of: "'", with: "'\\''")
+            : ""
+
+        let dockerRaw = plan.dockerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dockerSafe = (dockerRaw.isEmpty ? plan.folder : dockerRaw)
+            .lowercased()
+            .replacingOccurrences(of: "[^a-z0-9._-]", with: "", options: .regularExpression)
+        let dockerPortRaw = plan.dockerPortMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dockerPortSafe = dockerPortRaw.range(of: #"^[0-9]{1,5}:[0-9]{1,5}(/(tcp|udp))?$"#, options: .regularExpression) != nil
+            ? dockerPortRaw
+            : ""
+
+        let staticCmdRaw = plan.staticBuildCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let staticCmdSafe = staticCmdRaw.range(of: #"[;&|`$<>\\]"#, options: .regularExpression) == nil
+            ? staticCmdRaw
+            : ""
+        let staticOutRaw = plan.staticOutputDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let staticOutSafe = (staticOutRaw.isEmpty ? "auto" : staticOutRaw)
+            .replacingOccurrences(of: "..", with: "")
+            .replacingOccurrences(of: "'", with: "'\\''")
+
+        let envB64 = Data(plan.envText.utf8).base64EncodedString()
+
+        let domains = AddProjectWizard.parseDomains(plan.domain)
+        let primaryDomain = domains.first ?? ""
+        let siteFileName = primaryDomain.replacingOccurrences(of: "*", with: "_wildcard_")
+        let proxyPortInt = Int(plan.proxyPort) ?? 3000
+        let safePort = (1...65535).contains(proxyPortInt) ? String(proxyPortInt) : "3000"
+
+        var script = """
+        set +e
+        PARENT='\(parentSafe)'
+        FOLDER='\(folderSafe)'
+        URL='\(urlSafe)'
+        BRANCH='\(branchSafe)'
+        DEST="$PARENT/$FOLDER"
+        WEB_ROOT="$DEST"
+        SUDO=""
+        if [ "$(id -u)" -ne 0 ]; then
+          SUDO="sudo -n"
+        fi
+        \(Self.gitPrelude(token: plan.token))
+        install_node_deps() {
+          if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+            echo "== pnpm install =="
+            run_live pnpm install --frozen-lockfile || run_live pnpm install
+          elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then
+            echo "== yarn install =="
+            run_live yarn install
+          else
+            echo "== npm install =="
+            run_live npm install --no-audit --no-fund
+          fi
+        }
+        run_node_build() {
+          if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+            echo "== pnpm build =="
+            run_live pnpm build
+          elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then
+            echo "== yarn build =="
+            run_live yarn build
+          else
+            echo "== npm run build =="
+            run_live npm run build
+          fi
+        }
+
+        echo "== [1/5] git clone =="
+        echo "remote: $(sanitize_remote "$URL")"
+        echo "dest: $DEST"
+        [ -n "$BRANCH" ] && echo "branch: $BRANCH"
+        if [ -z "$FOLDER" ] || [ "$FOLDER" = "." ] || [ "$FOLDER" = ".." ]; then
+          echo "Invalid folder name"
+          exit 1
+        fi
+        if [ -e "$DEST" ]; then
+          echo "Destination already exists: $DEST"
+          exit 1
+        fi
+        mkdir -p "$PARENT" || exit 1
+        cd "$PARENT" || exit 1
+        AUTH=$(auth_url "$URL")
+        if [ -n "$BRANCH" ]; then
+          git -c safe.directory='*' clone --branch "$BRANCH" --single-branch -- "$AUTH" "$FOLDER" 2>&1 | redact_line
+        else
+          git -c safe.directory='*' clone -- "$AUTH" "$FOLDER" 2>&1 | redact_line
+        fi
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git clone failed (exit $ST)"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "If this is a private repo, add a GitHub token on the Source step."
+          fi
+          rm -rf "$DEST"
+          exit $ST
+        fi
+        git -C "$DEST" -c safe.directory="$DEST" remote set-url origin "$(sanitize_remote "$URL")" >/dev/null 2>&1
+        cd "$DEST" || exit 1
+        echo "cloned: $(pwd)"
+        """
+
+        // Stage 2: .env
+        if !plan.envText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            script.appendBash("""
+            echo "== [2/5] write .env =="
+            printf '%s' '\(envB64)' | base64 -d > "$DEST/.env"
+            chmod 600 "$DEST/.env" 2>/dev/null || true
+            echo "wrote $DEST/.env"
+            """)
+        } else if plan.copyEnvExampleIfEmpty {
+            script.appendBash("""
+            echo "== [2/5] environment =="
+            if [ -f "$DEST/.env.example" ]; then
+              cp "$DEST/.env.example" "$DEST/.env"
+              echo "copied .env.example -> .env"
+            elif [ -f "$DEST/.env.sample" ]; then
+              cp "$DEST/.env.sample" "$DEST/.env"
+              echo "copied .env.sample -> .env"
+            else
+              echo "no .env provided (skipped)"
+            fi
+            """)
+        } else {
+            script.appendBash("""
+            echo "== [2/5] environment (skipped) =="
+            """)
+        }
+
+        // Stage 3: Build & Runtime
+        switch plan.runtime {
+        case .docker:
+            let finalDockerName = dockerSafe.isEmpty ? "app" : dockerSafe
+            script.appendBash("""
+            echo "== [3/5] runtime: docker (\(finalDockerName)) =="
+            if ! command -v docker >/dev/null 2>&1; then
+              echo "Docker is not installed or not in PATH"
+              exit 1
+            fi
+            if [ -f docker-compose.yml ] || [ -f docker-compose.yaml ] || [ -f compose.yml ] || [ -f compose.yaml ]; then
+              echo "== docker compose up =="
+              run_live docker compose -p '\(finalDockerName)' up -d --build 2>&1 || run_live docker-compose -p '\(finalDockerName)' up -d --build 2>&1
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            elif [ -f Dockerfile ]; then
+              echo "== docker build =="
+              run_live docker build -t '\(finalDockerName)' .
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+              echo "== docker run =="
+              ENVFILE=""
+              [ -f .env ] && ENVFILE="--env-file .env"
+              PORTFLAG=""
+              \(dockerPortSafe.isEmpty ? "" : "PORTFLAG=\"-p \(dockerPortSafe)\"")
+              docker rm -f '\(finalDockerName)' >/dev/null 2>&1 || true
+              run_live docker run -d --name '\(finalDockerName)' --restart unless-stopped $PORTFLAG $ENVFILE '\(finalDockerName)'
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            else
+              echo "No docker-compose or Dockerfile found — repo cloned. Start a container from the Docker tab."
+            fi
+            """)
+
+        case .pm2:
+            script.appendBash("""
+            echo "== [3/5] runtime: pm2 (\(pm2NameSafe)) =="
+            if [ -f package.json ]; then
+              install_node_deps
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            """)
+            if plan.pm2RunBuild {
+                script.appendBash("""
+                  if grep -q '"build"' package.json 2>/dev/null; then
+                    run_node_build
+                    ST=$?
+                    [ $ST -eq 0 ] || exit $ST
+                  fi
+                """)
+            }
+            script.appendBash("""
+            fi
+            """)
+            if !startSafe.isEmpty {
+                let parts = startRaw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                let launch: String
+                if let first = parts.first, ["npm", "yarn", "pnpm", "node", "bun"].contains(first), parts.count > 1 {
+                    let rest = parts.dropFirst().map { $0.replacingOccurrences(of: "'", with: "'\\''") }.joined(separator: " ")
+                    launch = "run_pm2 start \(first) --name '\(pm2NameSafe)' -- \(rest)"
+                } else {
+                    launch = "run_pm2 start '\(startSafe)' --name '\(pm2NameSafe)'"
+                }
+                script.appendBash("""
+                echo "== pm2 start \(startSafe) =="
+                \(launch)
+                ST=$?
+                [ $ST -eq 0 ] || exit $ST
+                run_pm2 save >/dev/null 2>&1 || true
+                """)
+            } else {
+                script.appendBash("""
+                if [ -f ecosystem.config.js ] || [ -f ecosystem.config.cjs ] || [ -f ecosystem.config.mjs ]; then
+                  ECO=$(ls ecosystem.config.js ecosystem.config.cjs ecosystem.config.mjs 2>/dev/null | head -n 1)
+                  echo "== pm2 start $ECO =="
+                  run_pm2 start "$ECO"
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                  run_pm2 save >/dev/null 2>&1 || true
+                elif [ -f package.json ] && grep -q '"start"' package.json; then
+                  echo "== pm2 start npm --name \(pm2NameSafe) -- start =="
+                  run_pm2 start npm --name '\(pm2NameSafe)' -- start
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                  run_pm2 save >/dev/null 2>&1 || true
+                elif [ -f dist/main.js ]; then
+                  echo "== pm2 start dist/main.js =="
+                  run_pm2 start dist/main.js --name '\(pm2NameSafe)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                  run_pm2 save >/dev/null 2>&1 || true
+                elif [ -f server.js ]; then
+                  echo "== pm2 start server.js =="
+                  run_pm2 start server.js --name '\(pm2NameSafe)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                  run_pm2 save >/dev/null 2>&1 || true
+                elif [ -f index.js ]; then
+                  echo "== pm2 start index.js =="
+                  run_pm2 start index.js --name '\(pm2NameSafe)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                  run_pm2 save >/dev/null 2>&1 || true
+                else
+                  echo "Cloned. No start script found — assign PM2 from the project page."
+                fi
+                """)
+            }
+
+        case .staticBuild:
+            script.appendBash("""
+            echo "== [3/5] runtime: static build =="
+            if [ -f package.json ]; then
+              install_node_deps
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            """)
+            if !staticCmdSafe.isEmpty {
+                script.appendBash("""
+                  echo "== build: \(staticCmdSafe) =="
+                  run_live \(staticCmdSafe)
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                """)
+            } else {
+                script.appendBash("""
+                  if grep -q '"build"' package.json 2>/dev/null; then
+                    run_node_build
+                    ST=$?
+                    [ $ST -eq 0 ] || exit $ST
+                  else
+                    echo "No build script in package.json — serving repository files directly."
+                  fi
+                """)
+            }
+            script.appendBash("""
+            else
+              echo "No package.json found — serving static files directly."
+            fi
+            STATIC_OUT='\(staticOutSafe)'
+            if [ "$STATIC_OUT" = "auto" ]; then
+              if [ -d "$DEST/dist" ]; then WEB_ROOT="$DEST/dist"
+              elif [ -d "$DEST/build" ]; then WEB_ROOT="$DEST/build"
+              elif [ -d "$DEST/out" ]; then WEB_ROOT="$DEST/out"
+              elif [ -d "$DEST/public" ]; then WEB_ROOT="$DEST/public"
+              else WEB_ROOT="$DEST"
+              fi
+            elif [ "$STATIC_OUT" = "." ]; then
+              WEB_ROOT="$DEST"
+            else
+              WEB_ROOT="$DEST/$STATIC_OUT"
+            fi
+            if [ ! -d "$WEB_ROOT" ]; then
+              echo "Static output directory does not exist: $WEB_ROOT"
+              exit 1
+            fi
+            echo "static web root: $WEB_ROOT"
+            """)
+        }
+
+        // Stage 4: Nginx & SSL
+        if plan.configureNginx, !domains.isEmpty {
+            let safeSite = siteFileName.replacingOccurrences(of: "'", with: "'\\''")
+            let certPathVar: String?
+            let keyPathVar: String?
+
+            switch plan.sslMode {
+            case .none, .letsEncrypt:
+                certPathVar = nil
+                keyPathVar = nil
+            case .attachExisting:
+                certPathVar = "__CERT_PATH__"
+                keyPathVar = "__KEY_PATH__"
+            case .customPaste:
+                certPathVar = "/etc/nginx/ssl/\(siteFileName)/fullchain.pem"
+                keyPathVar = "/etc/nginx/ssl/\(siteFileName)/privkey.pem"
+            }
+
+            let nginxTemplate = Self.buildProjectNginxConfig(
+                plan: plan,
+                domains: domains,
+                proxyPort: safePort,
+                certPath: certPathVar,
+                keyPath: keyPathVar
+            )
+            let nginxB64 = Data(nginxTemplate.utf8).base64EncodedString()
+
+            script.appendBash("""
+            echo "== [4/5] nginx configuration (\(siteFileName)) =="
+            if ! command -v nginx >/dev/null 2>&1; then
+              echo "Nginx not found — attempting install..."
+              if command -v apt-get >/dev/null 2>&1; then
+                $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+                ST=$?
+                [ $ST -eq 0 ] || { echo "Failed to install nginx (sudo/root required)"; exit $ST; }
+                $SUDO systemctl enable nginx >/dev/null 2>&1 || true
+                $SUDO systemctl start nginx >/dev/null 2>&1 || true
+              else
+                echo "Nginx is not installed and apt-get is unavailable. Install nginx first."
+                exit 1
+              fi
+            fi
+            """)
+
+            if plan.sslMode == .customPaste {
+                let certB64 = Data(plan.customCertPEM.utf8).base64EncodedString()
+                let keyB64 = Data(plan.customKeyPEM.utf8).base64EncodedString()
+                script.appendBash("""
+                echo "== write custom SSL certificate =="
+                SSL_DIR="/etc/nginx/ssl/'\(safeSite)'"
+                mkdir -p "$SSL_DIR" 2>/dev/null || $SUDO mkdir -p "$SSL_DIR" || exit 1
+                TMP_CERT="/tmp/sctl_cert_$$.pem"
+                TMP_KEY="/tmp/sctl_key_$$.pem"
+                printf '%s' '\(certB64)' | base64 -d > "$TMP_CERT"
+                printf '%s' '\(keyB64)' | base64 -d > "$TMP_KEY"
+                mv "$TMP_CERT" "$SSL_DIR/fullchain.pem" 2>/dev/null || $SUDO mv "$TMP_CERT" "$SSL_DIR/fullchain.pem" || exit 1
+                mv "$TMP_KEY" "$SSL_DIR/privkey.pem" 2>/dev/null || $SUDO mv "$TMP_KEY" "$SSL_DIR/privkey.pem" || exit 1
+                chmod 644 "$SSL_DIR/fullchain.pem" 2>/dev/null || $SUDO chmod 644 "$SSL_DIR/fullchain.pem" || true
+                chmod 600 "$SSL_DIR/privkey.pem" 2>/dev/null || $SUDO chmod 600 "$SSL_DIR/privkey.pem" || true
+                echo "wrote SSL files in $SSL_DIR"
+                """)
+            } else if plan.sslMode == .attachExisting {
+                let safeCert = plan.existingCertPath.replacingOccurrences(of: "'", with: "'\\''")
+                let safeKey = plan.existingKeyPath.replacingOccurrences(of: "'", with: "'\\''")
+                script.appendBash("""
+                CERT_PATH='\(safeCert)'
+                KEY_PATH='\(safeKey)'
+                if [ ! -f "$CERT_PATH" ] && ! $SUDO test -f "$CERT_PATH" 2>/dev/null; then
+                  echo "Existing SSL certificate not found: $CERT_PATH"
+                  exit 1
+                fi
+                if [ ! -f "$KEY_PATH" ] && ! $SUDO test -f "$KEY_PATH" 2>/dev/null; then
+                  echo "Existing SSL private key not found: $KEY_PATH"
+                  exit 1
+                fi
+                echo "attaching existing SSL cert: $CERT_PATH"
+                """)
+            }
+
+            script.appendBash("""
+            SITE_NAME='\(safeSite)'
+            if [ -d /etc/nginx/sites-available ]; then
+              NGINX_DEST="/etc/nginx/sites-available/$SITE_NAME"
+              NGINX_LINK="/etc/nginx/sites-enabled/$SITE_NAME"
+            elif [ -d /etc/nginx/conf.d ]; then
+              NGINX_DEST="/etc/nginx/conf.d/${SITE_NAME}.conf"
+              NGINX_LINK=""
+            else
+              NGINX_DEST="/etc/nginx/$SITE_NAME"
+              NGINX_LINK=""
+            fi
+            NGINX_TMP="/tmp/sctl_nginx_create_$$.conf"
+            NGINX_BAK="/tmp/sctl_nginx_create_bak_$$.conf"
+            if [ -f "$NGINX_DEST" ]; then
+              cp -a "$NGINX_DEST" "$NGINX_BAK" 2>/dev/null || $SUDO cp -a "$NGINX_DEST" "$NGINX_BAK" 2>/dev/null || true
+            fi
+            python3 - '\(nginxB64)' "$WEB_ROOT" "${CERT_PATH:-}" "${KEY_PATH:-}" "$NGINX_TMP" <<'PY'
+            import base64, sys
+            raw = base64.b64decode(sys.argv[1]).decode("utf-8")
+            raw = raw.replace("__WEB_ROOT__", sys.argv[2])
+            if sys.argv[3]:
+                raw = raw.replace("__CERT_PATH__", sys.argv[3])
+            if sys.argv[4]:
+                raw = raw.replace("__KEY_PATH__", sys.argv[4])
+            with open(sys.argv[5], "w") as f:
+                f.write(raw)
+            PY
+            cp "$NGINX_TMP" "$NGINX_DEST" 2>/dev/null || $SUDO cp "$NGINX_TMP" "$NGINX_DEST" || { rm -f "$NGINX_TMP"; echo "Permission denied writing $NGINX_DEST"; exit 1; }
+            rm -f "$NGINX_TMP"
+            if [ -n "$NGINX_LINK" ]; then
+              ln -sf "$NGINX_DEST" "$NGINX_LINK" 2>/dev/null || $SUDO ln -sf "$NGINX_DEST" "$NGINX_LINK" || { echo "Failed to enable $NGINX_LINK"; exit 1; }
+            fi
+            TEST_OUT=$(nginx -t 2>&1 || $SUDO nginx -t 2>&1)
+            TEST_ST=$?
+            if [ $TEST_ST -ne 0 ]; then
+              if [ -f "$NGINX_BAK" ]; then
+                cp "$NGINX_BAK" "$NGINX_DEST" 2>/dev/null || $SUDO cp "$NGINX_BAK" "$NGINX_DEST" 2>/dev/null || true
+                rm -f "$NGINX_BAK"
+              fi
+              echo "Nginx config test failed:"
+              echo "$TEST_OUT"
+              exit $TEST_ST
+            fi
+            rm -f "$NGINX_BAK" 2>/dev/null || true
+            ($SUDO systemctl reload nginx 2>&1 || nginx -s reload 2>&1 || $SUDO nginx -s reload 2>&1) || { echo "Nginx reload failed"; exit 1; }
+            echo "nginx site active: $NGINX_DEST"
+            """)
+
+            if plan.sslMode == .letsEncrypt {
+                let dFlags = domains.map { "-d '\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }.joined(separator: " ")
+                let safeMail = plan.sslEmail.replacingOccurrences(of: "'", with: "'\\''")
+                let mailFlag = safeMail.isEmpty ? "--register-unsafely-without-email" : "-m '\(safeMail)'"
+                let redirFlag = plan.sslRedirectHTTPS ? "--redirect" : "--no-redirect"
+                script.appendBash("""
+                echo "== [5/5] Free SSL (Certbot) =="
+                if ! command -v certbot >/dev/null 2>&1; then
+                  \(plan.autoInstallCertbot ? """
+                  echo "Certbot not found — attempting install..."
+                  if command -v apt-get >/dev/null 2>&1; then
+                    $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y certbot python3-certbot-nginx
+                    ST=$?
+                    if [ $ST -ne 0 ]; then
+                      echo "Failed to install certbot. Project & HTTP Nginx site are live; install certbot and retry SSL."
+                      exit $ST
+                    fi
+                  else
+                    echo "Certbot is not installed and apt-get is unavailable. Project & HTTP Nginx site are live."
+                    exit 1
+                  fi
+                  """ : """
+                  echo "Certbot is not installed. Project & HTTP Nginx site are live; install certbot from Server Setup and issue SSL from Nginx tab."
+                  exit 1
+                  """)
+                fi
+                run_live $SUDO certbot --nginx \(dFlags) \(mailFlag) \(redirFlag) --non-interactive --agree-tos 2>&1
+                ST=$?
+                if [ $ST -ne 0 ]; then
+                  echo "Certbot failed (exit $ST). NOTE: Your project and HTTP Nginx config are live — verify DNS points to this server and retry SSL from the Nginx tab."
+                  exit $ST
+                fi
+                echo "Free SSL certificate issued & attached!"
+                """)
+            } else {
+                script.appendBash("""
+                echo "== [5/5] SSL complete (\(plan.sslMode.label)) =="
+                """)
+            }
+        } else {
+            script.appendBash("""
+            echo "== [4/5] nginx & SSL (skipped) =="
+            """)
+        }
+
+        // Stage 6: Persist metadata
+        let pm2Meta = rt == "pm2" ? pm2NameSafe : ""
+        let dockerMeta = rt == "docker" ? (dockerSafe.isEmpty ? "app" : dockerSafe) : ""
+        let domainMeta = plan.configureNginx ? domains.joined(separator: " ").replacingOccurrences(of: "'", with: "'\\''") : ""
+        let nginxSiteMeta = plan.configureNginx ? siteFileName.replacingOccurrences(of: "'", with: "'\\''") : ""
+        let sslMeta = plan.configureNginx ? plan.sslMode.rawValue : "none"
+
+        script.appendBash("""
+        python3 - '\(idSafe)' '\(pm2Meta)' '\(rt)' '\(dockerMeta)' '\(domainMeta)' '\(nginxSiteMeta)' '\(safePort)' "$WEB_ROOT" '\(sslMeta)' "$DEST" <<'PY'
+        import json, os, sys, datetime
+        pid, pm2_tgt, rt, docker_name, domain, nginx_site, port, web_root, ssl_mode, dest = sys.argv[1:11]
+        os.makedirs("/var/www/serverLogs", exist_ok=True)
+        p = "/var/www/serverLogs/projects.json"
+        data = {}
+        if os.path.isfile(p):
+            try:
+                with open(p, "r") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = data.get(pid) or {}
+        if pm2_tgt:
+            row["pm2Target"] = pm2_tgt
+        if rt:
+            row["runtime"] = rt
+        if docker_name:
+            row["dockerName"] = docker_name
+        if domain:
+            row["domain"] = domain
+        if nginx_site:
+            row["nginxSite"] = nginx_site
+        if port:
+            row["port"] = port
+        if web_root:
+            row["webRoot"] = web_root
+        if ssl_mode:
+            row["sslMode"] = ssl_mode
+        row["updatedAt"] = now_iso
+        data[pid] = row
+        with open(p, "w") as f:
+            json.dump(data, f, indent=2)
+
+        if os.path.isdir(dest):
+            local_p = os.path.join(dest, ".stt-project.json")
+            lrow = {}
+            if os.path.isfile(local_p):
+                try:
+                    with open(local_p, "r") as f:
+                        lrow = json.load(f) or {}
+                except Exception:
+                    lrow = {}
+            lrow.update(row)
+            with open(local_p, "w") as f:
+                json.dump(lrow, f, indent=2)
+        print("saved project meta")
+        PY
+        echo DONE
+        """)
+        return script
+    }
+
+    private static func buildProjectNginxConfig(
+        plan: AddProjectPlan,
+        domains: [String],
+        proxyPort: String,
+        certPath: String?,
+        keyPath: String?
+    ) -> String {
+        let serverNames = domains.joined(separator: " ")
+
+        let locationBlock: String
+        if plan.runtime == .staticBuild {
+            let tryTarget = plan.isSPA ? "/index.html" : "=404"
+            locationBlock = """
+                root __WEB_ROOT__;
+                index index.html index.htm;
+
+                location / {
+                    try_files $uri $uri/ \(tryTarget);
+                }
+            """
+        } else {
+            let wsHeaders = plan.enableWebSockets ? """
+                    proxy_http_version 1.1;
+                    proxy_set_header Upgrade $http_upgrade;
+                    proxy_set_header Connection 'upgrade';
+                    proxy_cache_bypass $http_upgrade;
+            """ : """
+                    proxy_http_version 1.1;
+            """
+            locationBlock = """
+                client_max_body_size 50M;
+
+                location / {
+                    proxy_pass http://127.0.0.1:\(proxyPort);
+            \(wsHeaders)
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto $scheme;
+                }
+            """
+        }
+
+        if let certPath, let keyPath {
+            if plan.sslRedirectHTTPS {
+                return """
+                server {
+                    listen 80;
+                    server_name \(serverNames);
+                    return 301 https://$host$request_uri;
+                }
+
+                server {
+                    listen 443 ssl http2;
+                    server_name \(serverNames);
+
+                    ssl_certificate \(certPath);
+                    ssl_certificate_key \(keyPath);
+                    ssl_protocols TLSv1.2 TLSv1.3;
+                    ssl_ciphers HIGH:!aNULL:!MD5;
+
+                \(locationBlock)
+                }
+                """
+            } else {
+                return """
+                server {
+                    listen 80;
+                    listen 443 ssl http2;
+                    server_name \(serverNames);
+
+                    ssl_certificate \(certPath);
+                    ssl_certificate_key \(keyPath);
+                    ssl_protocols TLSv1.2 TLSv1.3;
+                    ssl_ciphers HIGH:!aNULL:!MD5;
+
+                \(locationBlock)
+                }
+                """
+            }
+        }
+
+        return """
+        server {
+            listen 80;
+            server_name \(serverNames);
+
+        \(locationBlock)
+        }
+        """
     }
 
     func gitPull(path: String, githubToken: String? = nil) async throws -> String {
