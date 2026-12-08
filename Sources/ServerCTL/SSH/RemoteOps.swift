@@ -1,5 +1,18 @@
 import Foundation
 
+struct PM2QuickMetadata {
+    var branch: String = ""
+    var port: String = ""
+    var logBytes: Int64 = 0
+}
+
+struct ProjectBackgroundDetails {
+    var storageBytes: Int64 = 0
+    var childCount: Int = 0
+    var branch: String = ""
+    var remote: String = ""
+}
+
 extension SSHSession {
     func fetchHealth() async throws -> ServerHealth {
         let script = #"""
@@ -150,365 +163,396 @@ extension SSHSession {
         return Self.parseHealth(out)
     }
 
-    func fetchPM2() async throws -> [PM2Process] {
+    private func pm2ListCommandSnippet() -> String {
         let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        return """
+        list_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 || return 1
+          pm2 jlist
+        }
+        OUT=$(list_pm2)
+        if ! echo "$OUT" | grep -q '^\\['; then
+          if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+            OUT=$(su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && pm2 jlist')
+          fi
+        fi
+        """
+    }
+
+    func fetchPM2Fast() async throws -> [PM2Process] {
         let script = """
-set +e
-inspect_procs() {
-  python3 - "$1" << 'PY' 2>/dev/null || true
-import sys, json, os, subprocess, re
-
-try:
-    procs = json.loads(sys.argv[1])
-except Exception:
-    procs = []
-
-# 1. Parse all TCP listening ports from /proc/net/tcp and /proc/net/tcp6
-inode_to_port = {}
-system_listening_ports = set()
-for net_file in ('/proc/net/tcp', '/proc/net/tcp6'):
-    if os.path.isfile(net_file):
-        try:
-            with open(net_file, 'r') as f:
-                for line in f.readlines()[1:]:
-                    parts = line.split()
-                    if len(parts) >= 10 and parts[3] == '0A':
-                        local_addr = parts[1]
-                        colon = local_addr.find(':')
-                        if colon != -1:
-                            try:
-                                pt = int(local_addr[colon+1:], 16)
-                                ino = parts[9]
-                                if 0 < pt < 65536:
-                                    inode_to_port[ino] = pt
-                                    system_listening_ports.add(pt)
-                            except Exception:
-                                pass
-        except Exception:
-            pass
-
-# 2. Build process tree, cwd map, and listening ports per PID from /proc
-ppid_map = {}
-pid_listening = {}
-pid_cwd = {}
-pid_cmd = {}
-
-try:
-    for p_str in os.listdir('/proc'):
-        if p_str.isdigit():
-            p_id = int(p_str)
-            # Sockets in /proc/[pid]/fd
-            fd_dir = f'/proc/{p_str}/fd'
-            if os.path.isdir(fd_dir):
-                try:
-                    for fd in os.listdir(fd_dir):
-                        try:
-                            tgt = os.readlink(os.path.join(fd_dir, fd))
-                            if tgt.startswith('socket:['):
-                                ino = tgt[8:-1]
-                                if ino in inode_to_port:
-                                    pid_listening.setdefault(p_id, set()).add(inode_to_port[ino])
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-            # Cwd
-            try:
-                pid_cwd[p_id] = os.readlink(f'/proc/{p_str}/cwd')
-            except Exception:
-                pass
-            # Stat for ppid
-            try:
-                with open(f'/proc/{p_str}/stat', 'r') as f:
-                    c = f.read()
-                    rp = c.rfind(')')
-                    if rp != -1:
-                        ppid = int(c[rp+2:].split()[1])
-                        ppid_map.setdefault(ppid, []).append(p_id)
-            except Exception:
-                pass
-            # Cmdline
-            try:
-                with open(f'/proc/{p_str}/cmdline', 'rb') as f:
-                    pid_cmd[p_id] = f.read().replace(b'\\x00', b' ').decode('utf-8', errors='ignore')
-            except Exception:
-                pass
-except Exception:
-    pass
-
-# 3. Also parse output from ss / netstat / lsof for additional PID-port mappings
-try:
-    sock_out = subprocess.check_output("ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null", shell=True, text=True, stderr=subprocess.DEVNULL)
-    for line in sock_out.splitlines():
-        pids = [int(x) for x in re.findall(r'pid=(\\d+)', line)]
-        if not pids and 'LISTEN' in line:
-            toks = line.split()
-            if len(toks) >= 2 and toks[1].isdigit():
-                pids.append(int(toks[1]))
-            for t in toks:
-                if '/' in t:
-                    first = t.split('/')[0]
-                    if first.isdigit():
-                        pids.append(int(first))
-        for m in re.finditer(r':(\\d+)(?:\\s+|\\*|$)', line):
-            pt = int(m.group(1))
-            if 0 < pt < 65536:
-                system_listening_ports.add(pt)
-                for p_id in pids:
-                    pid_listening.setdefault(p_id, set()).add(pt)
-except Exception:
-    pass
-
-def extract_arg_ports(args_val):
-    res = set()
-    if not args_val: return res
-    if isinstance(args_val, str):
-        for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', args_val):
-            if 0 < int(val) < 65536: res.add(int(val))
-    elif isinstance(args_val, list):
-        for i, a in enumerate(args_val):
-            if a in ('-p', '--port') and i + 1 < len(args_val):
-                v = str(args_val[i + 1]).strip()
-                if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
-            elif isinstance(a, str) and a.startswith(('-p=', '--port=')):
-                v = a.split('=', 1)[1].strip()
-                if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
-    return res
-
-for p in procs:
-    name = p.get("name") or ""
-    pm_id = p.get("pm_id")
-    if pm_id is None:
-        pm_id = (p.get("pm2_env") or {}).get("pm_id", 0)
-    root_pid = p.get("pid") or 0
-    pm2_env = p.get("pm2_env") or {}
-    cwd = pm2_env.get("pm_cwd") or ""
-
-    branch = ""
-    if cwd and os.path.isdir(os.path.join(cwd, ".git")):
-        try:
-            branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-            if branch in ("HEAD", "origin") or branch.startswith("(HEAD"):
-                try:
-                    branch = subprocess.check_output(["git", "-C", cwd, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, text=True).strip()
-                except Exception:
-                    try:
-                        branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-                    except Exception:
-                        branch = ""
-        except Exception:
-            pass
-
-    ports = set()
-
-    # Step A: Check root_pid and all its child / descendant processes
-    if root_pid > 0:
-        desc = [root_pid]
-        queue = [root_pid]
-        while queue:
-            curr = queue.pop(0)
-            for ch in ppid_map.get(curr, []):
-                if ch not in desc:
-                    desc.append(ch)
-                    queue.append(ch)
-        for d in desc:
-            for pt in pid_listening.get(d, []):
-                ports.add(pt)
-
-    # Step B: Check any running node / next / python process with matching cwd
-    if cwd and os.path.isdir(cwd):
-        real_cwd = os.path.realpath(cwd)
-        for p_id, p_cwd in pid_cwd.items():
-            if p_cwd == cwd or p_cwd == real_cwd or p_cwd.startswith(real_cwd + "/"):
-                cmd = pid_cmd.get(p_id, "").lower()
-                if any(x in cmd for x in ("node", "next", "npm", "yarn", "pnpm", "bun", "python", "server")):
-                    for pt in pid_listening.get(p_id, []):
-                        ports.add(pt)
-
-    # Step C: Check PM2 args and node_args
-    ports.update(extract_arg_ports(pm2_env.get("args")))
-    ports.update(extract_arg_ports(pm2_env.get("node_args")))
-
-    # Step D: Check PORT in env
-    env_dict = pm2_env.get("env") or {}
-    for env_src in (env_dict, pm2_env):
-        for k in ("PORT", "port", "NEXT_PUBLIC_PORT"):
-            val = env_src.get(k)
-            if val is not None and str(val).strip().isdigit():
-                v = int(str(val).strip())
-                if 0 < v < 65536: ports.add(v)
-
-    # Step E: Check .env files in cwd
-    if not ports and cwd and os.path.isdir(cwd):
-        for ef in (".env.production", ".env.local", ".env", ".env.development"):
-            ep = os.path.join(cwd, ef)
-            if os.path.isfile(ep):
-                try:
-                    with open(ep, "r", errors="ignore") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line.startswith(("PORT=", "NEXT_PUBLIC_PORT=")):
-                                val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                                if val.isdigit() and 0 < int(val) < 65536:
-                                    ports.add(int(val))
-                                    break
-                except Exception:
-                    pass
-                if ports: break
-
-    # Step F: Check package.json scripts (e.g. next start -p 3000)
-    if not ports and cwd and os.path.isdir(cwd):
-        pkg_p = os.path.join(cwd, "package.json")
-        if os.path.isfile(pkg_p):
-            try:
-                pkg_data = json.load(open(pkg_p, "r", errors="ignore"))
-                scripts = pkg_data.get("scripts") or {}
-                for sc in ("start", "dev"):
-                    cmd_str = scripts.get(sc) or ""
-                    for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', cmd_str):
-                        if 0 < int(val) < 65536: ports.add(int(val))
-                    for val in re.findall(r'PORT=(\\d+)', cmd_str):
-                        if 0 < int(val) < 65536: ports.add(int(val))
-                deps = {}
-                deps.update(pkg_data.get("dependencies") or {})
-                deps.update(pkg_data.get("devDependencies") or {})
-                if not ports and "next" in deps:
-                    if 3000 in system_listening_ports:
-                        ports.add(3000)
-            except Exception:
-                pass
-
-    out_log = pm2_env.get("pm_out_log_path") or ""
-    err_log = pm2_env.get("pm_err_log_path") or ""
-    log_bytes = 0
-    for lp in (out_log, err_log):
-        if lp and os.path.isfile(lp):
-            try:
-                log_bytes += os.path.getsize(lp)
-            except Exception:
-                pass
-
-    dir_bytes = 0
-    if cwd and os.path.isdir(cwd):
-        try:
-            out = subprocess.check_output(["du", "-sk", os.path.realpath(cwd)], stderr=subprocess.DEVNULL, timeout=2, text=True)
-            dir_bytes = int(out.split()[0]) * 1024
-        except Exception:
-            dir_bytes = 0
-
-    port_str = ", ".join(str(x) for x in sorted(ports))
-    print(f"{pm_id}:::{name}:::{branch}:::{port_str}:::{dir_bytes}:::{log_bytes}")
-PY
-}
-list_pm2() {
-  export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
-  [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
-  [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
-  command -v pm2 >/dev/null 2>&1 || return 1
-  pm2 jlist
-}
-OUT=$(list_pm2)
-if echo "$OUT" | grep -q '^\\['; then
-  echo "$OUT"
-  echo "___PORTS___"
-  (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
-  echo "___META___"
-  inspect_procs "$OUT"
-  exit 0
-fi
-if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
-  OUT=$(su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && pm2 jlist')
-  if echo "$OUT" | grep -q '^\\['; then
-    echo "$OUT"
-    echo "___PORTS___"
-    (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
-    echo "___META___"
-    inspect_procs "$OUT"
-    exit 0
-  fi
-fi
-echo "ERR=${OUT:-pm2 not found in PATH}"
-exit 1
-"""
-        let result = await execAllowFail(script, timeout: 20)
+        set +e
+        \(pm2ListCommandSnippet())
+        if echo "$OUT" | grep -q '^\\['; then
+          echo "$OUT"
+          exit 0
+        fi
+        echo "ERR=${OUT:-pm2 not found in PATH}"
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 15)
         let combined = result.stdout + "\n" + result.stderr
         if combined.contains("ERR=") && !combined.contains("[") {
             let msg = combined.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
             throw RemoteError.failed(msg ?? "PM2 is not installed or not in PATH")
         }
-        var jsonPart = combined
-        var pidToPorts: [Int: [Int]] = [:]
-        var nameToBranch: [String: String] = [:]
-        var pmIdToPort: [Int: String] = [:]
-        var nameToPort: [String: String] = [:]
-        var pmIdToStorage: [Int: (dir: Int64, log: Int64)] = [:]
-        var nameToStorage: [String: (dir: Int64, log: Int64)] = [:]
-
-        if combined.contains("___META___") {
-            let mParts = combined.components(separatedBy: "___META___")
-            if mParts.count > 1 {
-                for line in mParts[1].components(separatedBy: CharacterSet.newlines) {
-                    let segs = line.components(separatedBy: ":::")
-                    if segs.count >= 4 {
-                        let pmId = Int(segs[0].trimmingCharacters(in: .whitespacesAndNewlines))
-                        let procName = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                        let br = segs[2].trimmingCharacters(in: .whitespacesAndNewlines)
-                        let pt = segs[3].trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let pmId, !pt.isEmpty { pmIdToPort[pmId] = pt }
-                        if !procName.isEmpty && !pt.isEmpty { nameToPort[procName] = pt }
-                        if !procName.isEmpty && !br.isEmpty { nameToBranch[procName] = br }
-                        if segs.count >= 6 {
-                            let dirB = Int64(segs[4].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-                            let logB = Int64(segs[5].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-                            if let pmId { pmIdToStorage[pmId] = (dirB, logB) }
-                            if !procName.isEmpty { nameToStorage[procName] = (dirB, logB) }
-                        }
-                    }
-                }
-            }
-            jsonPart = mParts[0]
-        }
-
-        if combined.contains("___BRANCHES___") {
-            let bParts = combined.components(separatedBy: "___BRANCHES___")
-            if bParts.count > 1 {
-                for line in bParts[1].components(separatedBy: CharacterSet.newlines) {
-                    let segs = line.components(separatedBy: ":::")
-                    if segs.count >= 2 {
-                        let procName = segs[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                        let br = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !procName.isEmpty && !br.isEmpty && nameToBranch[procName] == nil {
-                            nameToBranch[procName] = br
-                        }
-                    }
-                }
-            }
-            if !combined.contains("___META___") {
-                jsonPart = bParts[0]
-            }
-        }
-
-        if jsonPart.contains("___PORTS___") {
-            let pParts = jsonPart.components(separatedBy: "___PORTS___")
-            jsonPart = pParts[0]
-            if pParts.count > 1 {
-                pidToPorts = Self.parseListeningPortsByPid(pParts[1])
-            }
-        }
-
-        let parsed = Self.parsePM2(
-            jsonPart,
-            pidToPorts: pidToPorts,
-            nameToBranch: nameToBranch,
-            pmIdToPort: pmIdToPort,
-            nameToPort: nameToPort,
-            pmIdToStorage: pmIdToStorage,
-            nameToStorage: nameToStorage
-        )
+        let parsed = Self.parsePM2(result.stdout)
         if parsed.isEmpty, result.status != 0 {
             throw RemoteError.failed("PM2 is not installed or not in PATH")
         }
         return parsed
+    }
+
+    func fetchPM2QuickMetadata() async -> (byId: [Int: PM2QuickMetadata], byName: [String: PM2QuickMetadata]) {
+        let script = """
+        set +e
+        \(pm2ListCommandSnippet())
+        if ! echo "$OUT" | grep -q '^\\['; then
+          exit 0
+        fi
+        SOCK_OUT=$( (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true )
+        printf '%s\\n___SOCK_SPLIT___\\n%s' "$OUT" "$SOCK_OUT" | python3 - << 'PY' 2>/dev/null || true
+        import sys, json, os, subprocess, re
+
+        raw_in = sys.stdin.read()
+        parts = raw_in.split("\\n___SOCK_SPLIT___\\n", 1)
+        j_raw = parts[0] if parts else "[]"
+        sock_out = parts[1] if len(parts) > 1 else ""
+
+        try:
+            procs = json.loads(j_raw)
+        except Exception:
+            procs = []
+
+        if not procs:
+            sys.exit(0)
+
+        pid_listening = {}
+        system_listening_ports = set()
+        for line in sock_out.splitlines():
+            pids = [int(x) for x in re.findall(r'pid=(\\d+)', line)]
+            if not pids and 'LISTEN' in line:
+                toks = line.split()
+                if len(toks) >= 2 and toks[1].isdigit():
+                    pids.append(int(toks[1]))
+                for t in toks:
+                    if '/' in t:
+                        first = t.split('/')[0]
+                        if first.isdigit():
+                            pids.append(int(first))
+            for m in re.finditer(r':(\\d+)(?:\\s+|\\*|$)', line):
+                pt = int(m.group(1))
+                if 0 < pt < 65536:
+                    system_listening_ports.add(pt)
+                    for p_id in pids:
+                        pid_listening.setdefault(p_id, set()).add(pt)
+
+        # Fallback to /proc/net/tcp only if ss/netstat/lsof did not expose any PID->port mappings
+        if not pid_listening:
+            inode_to_port = {}
+            for net_file in ('/proc/net/tcp', '/proc/net/tcp6'):
+                if os.path.isfile(net_file):
+                    try:
+                        with open(net_file, 'r') as f:
+                            for line in f.readlines()[1:]:
+                                ps = line.split()
+                                if len(ps) >= 10 and ps[3] == '0A':
+                                    local_addr = ps[1]
+                                    colon = local_addr.find(':')
+                                    if colon != -1:
+                                        try:
+                                            pt = int(local_addr[colon+1:], 16)
+                                            ino = ps[9]
+                                            if 0 < pt < 65536:
+                                                inode_to_port[ino] = pt
+                                                system_listening_ports.add(pt)
+                                        except Exception:
+                                            pass
+                    except Exception:
+                        pass
+            if inode_to_port:
+                try:
+                    for p_str in os.listdir('/proc'):
+                        if p_str.isdigit():
+                            fd_dir = f'/proc/{p_str}/fd'
+                            if os.path.isdir(fd_dir):
+                                try:
+                                    p_id = int(p_str)
+                                    for fd in os.listdir(fd_dir):
+                                        try:
+                                            tgt = os.readlink(os.path.join(fd_dir, fd))
+                                            if tgt.startswith('socket:['):
+                                                ino = tgt[8:-1]
+                                                if ino in inode_to_port:
+                                                    pid_listening.setdefault(p_id, set()).add(inode_to_port[ino])
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
+        ppid_map = {}
+        pid_cwd = {}
+        pid_cmd = {}
+        listening_pids = set(pid_listening.keys())
+
+        try:
+            for p_str in os.listdir('/proc'):
+                if p_str.isdigit():
+                    p_id = int(p_str)
+                    try:
+                        with open(f'/proc/{p_str}/stat', 'r') as f:
+                            c = f.read()
+                            rp = c.rfind(')')
+                            if rp != -1:
+                                ppid = int(c[rp+2:].split()[1])
+                                ppid_map.setdefault(ppid, []).append(p_id)
+                    except Exception:
+                        pass
+                    if p_id in listening_pids:
+                        try:
+                            pid_cwd[p_id] = os.readlink(f'/proc/{p_str}/cwd')
+                        except Exception:
+                            pass
+                        try:
+                            with open(f'/proc/{p_str}/cmdline', 'rb') as f:
+                                pid_cmd[p_id] = f.read().replace(b'\\x00', b' ').decode('utf-8', errors='ignore')
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        def extract_arg_ports(args_val):
+            res = set()
+            if not args_val: return res
+            if isinstance(args_val, str):
+                for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', args_val):
+                    if 0 < int(val) < 65536: res.add(int(val))
+            elif isinstance(args_val, list):
+                for i, a in enumerate(args_val):
+                    if a in ('-p', '--port') and i + 1 < len(args_val):
+                        v = str(args_val[i + 1]).strip()
+                        if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
+                    elif isinstance(a, str) and a.startswith(('-p=', '--port=')):
+                        v = a.split('=', 1)[1].strip()
+                        if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
+            return res
+
+        def fast_branch(cwd):
+            if not cwd: return ""
+            head_path = os.path.join(cwd, ".git", "HEAD")
+            if os.path.isfile(head_path):
+                try:
+                    txt = open(head_path, "r", errors="ignore").read().strip()
+                    if txt.startswith("ref: refs/heads/"):
+                        return txt[16:]
+                    if txt.startswith("ref: "):
+                        return txt[5:]
+                except Exception:
+                    pass
+            if os.path.exists(os.path.join(cwd, ".git")):
+                try:
+                    br = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                    if br in ("HEAD", "origin") or br.startswith("(HEAD"):
+                        try:
+                            return subprocess.check_output(["git", "-C", cwd, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                        except Exception:
+                            return subprocess.check_output(["git", "-C", cwd, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                    return br
+                except Exception:
+                    pass
+            return ""
+
+        branch_cache = {}
+        for p in procs:
+            name = p.get("name") or ""
+            pm_id = p.get("pm_id")
+            if pm_id is None:
+                pm_id = (p.get("pm2_env") or {}).get("pm_id", 0)
+            root_pid = p.get("pid") or 0
+            pm2_env = p.get("pm2_env") or {}
+            cwd = pm2_env.get("pm_cwd") or ""
+
+            if cwd not in branch_cache:
+                branch_cache[cwd] = fast_branch(cwd)
+            branch = branch_cache[cwd]
+
+            ports = set()
+            if root_pid > 0:
+                desc = {root_pid}
+                queue = [root_pid]
+                while queue:
+                    curr = queue.pop(0)
+                    for ch in ppid_map.get(curr, []):
+                        if ch not in desc:
+                            desc.add(ch)
+                            queue.append(ch)
+                for d in desc:
+                    for pt in pid_listening.get(d, []):
+                        ports.add(pt)
+
+            if cwd and os.path.isdir(cwd):
+                real_cwd = os.path.realpath(cwd)
+                for p_id, p_cwd in pid_cwd.items():
+                    if p_cwd == cwd or p_cwd == real_cwd or p_cwd.startswith(real_cwd + "/"):
+                        cmd = pid_cmd.get(p_id, "").lower()
+                        if any(x in cmd for x in ("node", "next", "npm", "yarn", "pnpm", "bun", "python", "server")):
+                            for pt in pid_listening.get(p_id, []):
+                                ports.add(pt)
+
+            ports.update(extract_arg_ports(pm2_env.get("args")))
+            ports.update(extract_arg_ports(pm2_env.get("node_args")))
+
+            env_dict = pm2_env.get("env") or {}
+            for env_src in (env_dict, pm2_env):
+                for k in ("PORT", "port", "NEXT_PUBLIC_PORT"):
+                    val = env_src.get(k)
+                    if val is not None and str(val).strip().isdigit():
+                        v = int(str(val).strip())
+                        if 0 < v < 65536: ports.add(v)
+
+            if not ports and cwd and os.path.isdir(cwd):
+                for ef in (".env.production", ".env.local", ".env", ".env.development"):
+                    ep = os.path.join(cwd, ef)
+                    if os.path.isfile(ep):
+                        try:
+                            with open(ep, "r", errors="ignore") as f:
+                                for line in f:
+                                    line = line.strip()
+                                    if line.startswith(("PORT=", "NEXT_PUBLIC_PORT=")):
+                                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                        if val.isdigit() and 0 < int(val) < 65536:
+                                            ports.add(int(val))
+                                            break
+                        except Exception:
+                            pass
+                        if ports: break
+
+            if not ports and cwd and os.path.isdir(cwd):
+                pkg_p = os.path.join(cwd, "package.json")
+                if os.path.isfile(pkg_p):
+                    try:
+                        pkg_data = json.load(open(pkg_p, "r", errors="ignore"))
+                        scripts = pkg_data.get("scripts") or {}
+                        for sc in ("start", "dev"):
+                            cmd_str = scripts.get(sc) or ""
+                            for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', cmd_str):
+                                if 0 < int(val) < 65536: ports.add(int(val))
+                            for val in re.findall(r'PORT=(\\d+)', cmd_str):
+                                if 0 < int(val) < 65536: ports.add(int(val))
+                        deps = {}
+                        deps.update(pkg_data.get("dependencies") or {})
+                        deps.update(pkg_data.get("devDependencies") or {})
+                        if not ports and "next" in deps and 3000 in system_listening_ports:
+                            ports.add(3000)
+                    except Exception:
+                        pass
+
+            out_log = pm2_env.get("pm_out_log_path") or ""
+            err_log = pm2_env.get("pm_err_log_path") or ""
+            log_bytes = 0
+            for lp in (out_log, err_log):
+                if lp and os.path.isfile(lp):
+                    try:
+                        log_bytes += os.path.getsize(lp)
+                    except Exception:
+                        pass
+
+            port_str = ", ".join(str(x) for x in sorted(ports))
+            print(f"{pm_id}:::{name}:::{branch}:::{port_str}:::{log_bytes}")
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 15)
+        var byId: [Int: PM2QuickMetadata] = [:]
+        var byName: [String: PM2QuickMetadata] = [:]
+        for line in result.stdout.components(separatedBy: CharacterSet.newlines) {
+            let segs = line.components(separatedBy: ":::")
+            if segs.count >= 5 {
+                let pmId = Int(segs[0].trimmingCharacters(in: .whitespacesAndNewlines))
+                let procName = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let br = segs[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                let pt = segs[3].trimmingCharacters(in: .whitespacesAndNewlines)
+                let logB = Int64(segs[4].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                let meta = PM2QuickMetadata(branch: br, port: pt, logBytes: logB)
+                if let pmId { byId[pmId] = meta }
+                if !procName.isEmpty { byName[procName] = meta }
+            }
+        }
+        return (byId, byName)
+    }
+
+    func fetchPM2Storage(cwds: [String]) async -> [String: Int64] {
+        let unique = Array(Set(cwds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        guard !unique.isEmpty,
+              let jsonData = try? JSONSerialization.data(withJSONObject: unique, options: []),
+              let b64 = String(data: jsonData.base64EncodedData(), encoding: .utf8) else {
+            return [:]
+        }
+        let script = """
+        set +e
+        python3 - '\(b64)' << 'PY' 2>/dev/null || true
+        import sys, json, os, subprocess, base64
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            cwds = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
+        except Exception:
+            cwds = []
+
+        def measure(p):
+            if not p or not os.path.isdir(p):
+                return (p, 0)
+            try:
+                out = subprocess.check_output(["du", "-sk", os.path.realpath(p)], stderr=subprocess.DEVNULL, timeout=5, text=True)
+                return (p, int(out.split()[0]) * 1024)
+            except Exception:
+                return (p, 0)
+
+        results = {}
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for p, sz in ex.map(measure, cwds):
+                if sz > 0:
+                    results[p] = sz
+        print(json.dumps(results))
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 25)
+        guard let line = result.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }),
+              let data = String(line).data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var out: [String: Int64] = [:]
+        for (k, v) in dict {
+            if let i64 = v as? Int64 { out[k] = i64 }
+            else if let i = v as? Int { out[k] = Int64(i) }
+            else if let d = v as? Double { out[k] = Int64(d) }
+        }
+        return out
+    }
+
+    func fetchPM2() async throws -> [PM2Process] {
+        var processes = try await fetchPM2Fast()
+        let uniqueCwds = Array(Set(processes.map(\.cwd).filter { !$0.isEmpty }))
+        async let metaTask = fetchPM2QuickMetadata()
+        async let storageTask = fetchPM2Storage(cwds: uniqueCwds)
+        let (meta, storage) = await (metaTask, storageTask)
+
+        for i in processes.indices {
+            let p = processes[i]
+            if let m = meta.byId[p.id] ?? meta.byName[p.name] {
+                if !m.branch.isEmpty { processes[i].branch = m.branch }
+                if !m.port.isEmpty { processes[i].port = m.port }
+                processes[i].logBytes = m.logBytes
+            }
+            let dirBytes = storage[p.cwd] ?? 0
+            processes[i].storageBytes = dirBytes + processes[i].logBytes
+        }
+        return processes
     }
 
     func pm2Action(target: String, action: String) async throws -> String {
@@ -744,7 +788,148 @@ exit 1
         Self.int64Value(value)
     }
 
+    func fetchDockerFast() async throws -> [DockerContainer] {
+        let list = await execAllowFail(#"docker ps -a --format '{{json .}}'"#, timeout: 15)
+        if list.status != 0 {
+            let msg = [list.stderr, list.stdout].joined(separator: "\n")
+            if msg.localizedCaseInsensitiveContains("not found") || msg.contains("command not found") {
+                throw RemoteError.failed("Docker is not installed or not in PATH")
+            }
+            if msg.localizedCaseInsensitiveContains("cannot connect") || msg.localizedCaseInsensitiveContains("daemon") {
+                throw RemoteError.failed("Docker daemon is not running")
+            }
+            throw RemoteError.failed(msg.isEmpty ? "Docker list failed" : msg)
+        }
+        return Self.parseDocker(list.stdout, stats: [:])
+    }
+
+    func fetchDockerStats() async -> [String: (Double, Int)] {
+        let statsOut = await execAllowFail(#"docker stats --no-stream --format '{{json .}}'"#, timeout: 25)
+        guard statsOut.status == 0 else { return [:] }
+        return Self.parseDockerStats(statsOut.stdout)
+    }
+
+    func fetchDockerSizes() async -> [String: (size: String, sizeBytes: Int64, virtualSizeBytes: Int64)] {
+        let out = await execAllowFail(#"docker ps -a -s --format '{{json .}}'"#, timeout: 25)
+        guard out.status == 0 else { return [:] }
+        var map: [String: (size: String, sizeBytes: Int64, virtualSizeBytes: Int64)] = [:]
+        for line in out.stdout.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let fullId = String(describing: row["ID"] ?? row["Id"] ?? "")
+            let id = String(fullId.prefix(12))
+            guard !id.isEmpty else { continue }
+            let rawSize = String(describing: row["Size"] ?? row["size"] ?? "").trimmingCharacters(in: .whitespaces)
+            let parsed = Self.parseDockerSizeString(rawSize)
+            if !parsed.size.isEmpty || parsed.sizeBytes > 0 || parsed.virtualSizeBytes > 0 {
+                map[id] = parsed
+            }
+        }
+        return map
+    }
+
+    func fetchDockerProjectMeta(for containers: [DockerContainer]) async -> [String: (path: String?, branch: String?)] {
+        let projectContainers = containers.filter { !$0.isUtility }
+        guard !projectContainers.isEmpty else { return [:] }
+
+        let payloadList: [[String: String]] = projectContainers.map { c in
+            var item: [String: String] = ["id": c.id, "name": c.name]
+            if let p = c.projectPath, !p.isEmpty { item["path"] = p }
+            if let cp = c.composeProject, !cp.isEmpty { item["composeProject"] = cp }
+            return item
+        }
+
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadList, options: []),
+              let b64 = String(data: jsonData.base64EncodedData(), encoding: .utf8) else {
+            return [:]
+        }
+
+        let script = """
+        set +e
+        python3 - '\(b64)' << 'PY' 2>/dev/null || true
+        import sys, json, os, subprocess, base64
+
+        try:
+            items = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
+        except Exception:
+            items = []
+
+        def fast_branch(cand):
+            hf = os.path.join(cand, ".git", "HEAD")
+            if os.path.isfile(hf):
+                try:
+                    txt = open(hf, "r", errors="ignore").read().strip()
+                    if txt.startswith("ref: refs/heads/"):
+                        return txt[16:]
+                    if txt.startswith("ref: "):
+                        return txt[5:]
+                except Exception:
+                    pass
+            if os.path.exists(os.path.join(cand, ".git")):
+                try:
+                    b = subprocess.check_output(["git", "-C", cand, "branch", "--show-current"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                    if not b:
+                        b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                    if b in ("HEAD", "origin") or b.startswith("(HEAD"):
+                        try:
+                            b = subprocess.check_output(["git", "-C", cand, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                        except Exception:
+                            try:
+                                b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+                            except Exception:
+                                b = ""
+                    return b
+                except Exception:
+                    pass
+            return ""
+
+        results = {}
+        for item in items:
+            cid = item.get('id', '')
+            cname = item.get('name', '')
+            cproj = item.get('composeProject', '')
+            explicit_path = item.get('path', '')
+
+            candidates = []
+            if explicit_path:
+                candidates.append(explicit_path)
+            if cname:
+                candidates.extend([f"/var/www/{cname}", f"/home/ubuntu/{cname}", f"/root/{cname}"])
+            if cproj and cproj != cname:
+                candidates.extend([f"/var/www/{cproj}", f"/home/ubuntu/{cproj}", f"/root/{cproj}"])
+
+            resolved_path = None
+            branch = ""
+            for cand in candidates:
+                if os.path.isdir(cand):
+                    resolved_path = cand
+                    branch = fast_branch(cand)
+                    break
+
+            results[cid] = {'path': resolved_path, 'branch': branch}
+
+        print(json.dumps(results))
+        PY
+        """
+        let out = await execAllowFail(script, timeout: 15)
+        guard out.status == 0,
+              let line = out.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }),
+              let data = String(line).data(using: .utf8),
+              let map = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+            return [:]
+        }
+        var res: [String: (path: String?, branch: String?)] = [:]
+        for (cid, info) in map {
+            let p = (info["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let b = (info["branch"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            res[cid] = (p, b)
+        }
+        return res
+    }
+
     func fetchDocker() async throws -> [DockerContainer] {
+        async let statsTask = fetchDockerStats()
         var list = await execAllowFail(#"docker ps -a -s --format '{{json .}}'"#, timeout: 25)
         if list.status != 0 {
             list = await execAllowFail(#"docker ps -a --format '{{json .}}'"#, timeout: 20)
@@ -759,11 +944,7 @@ exit 1
             }
             throw RemoteError.failed(msg.isEmpty ? "Docker list failed" : msg)
         }
-        var stats: [String: (Double, Int)] = [:]
-        let statsOut = await execAllowFail(#"docker stats --no-stream --format '{{json .}}'"#, timeout: 25)
-        if statsOut.status == 0 {
-            stats = Self.parseDockerStats(statsOut.stdout)
-        }
+        let stats = await statsTask
         var containers = Self.parseDocker(list.stdout, stats: stats)
         containers = await enrichDockerContainers(containers)
         return containers
@@ -771,100 +952,13 @@ exit 1
 
     private func enrichDockerContainers(_ containers: [DockerContainer]) async -> [DockerContainer] {
         var enriched = containers
-        let projectIndices = enriched.indices.filter { !enriched[$0].isUtility }
-        guard !projectIndices.isEmpty else { return enriched }
-
-        var payloadList: [[String: String]] = []
-        for idx in projectIndices {
-            let c = enriched[idx]
-            var item: [String: String] = [
-                "id": c.id,
-                "name": c.name
-            ]
-            if let p = c.projectPath, !p.isEmpty { item["path"] = p }
-            if let cp = c.composeProject, !cp.isEmpty { item["composeProject"] = cp }
-            payloadList.append(item)
-        }
-
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadList, options: []),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return enriched
-        }
-
-        let script = """
-set +e
-python3 - "$1" << 'PY' 2>/dev/null || true
-import sys, json, os, subprocess
-
-try:
-    items = json.loads(sys.argv[1])
-except Exception:
-    items = []
-
-results = {}
-for item in items:
-    cid = item.get('id', '')
-    cname = item.get('name', '')
-    cproj = item.get('composeProject', '')
-    explicit_path = item.get('path', '')
-    
-    candidates = []
-    if explicit_path:
-        candidates.append(explicit_path)
-    if cname:
-        candidates.append(f"/var/www/{cname}")
-        candidates.append(f"/home/ubuntu/{cname}")
-        candidates.append(f"/root/{cname}")
-    if cproj and cproj != cname:
-        candidates.append(f"/var/www/{cproj}")
-        candidates.append(f"/home/ubuntu/{cproj}")
-        candidates.append(f"/root/{cproj}")
-        
-    resolved_path = None
-    branch = ""
-    
-    for cand in candidates:
-        if os.path.isdir(cand):
-            resolved_path = cand
-            try:
-                b = subprocess.check_output(["git", "-C", cand, "branch", "--show-current"], stderr=subprocess.DEVNULL, text=True).strip()
-                if not b:
-                    b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-                if b in ("HEAD", "origin") or b.startswith("(HEAD"):
-                    try:
-                        b = subprocess.check_output(["git", "-C", cand, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, text=True).strip()
-                    except Exception:
-                        try:
-                            b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-                        except Exception:
-                            b = ""
-                branch = b
-            except Exception:
-                branch = ""
-            break
-            
-    results[cid] = {'path': resolved_path, 'branch': branch}
-
-print(json.dumps(results))
-PY
-"""
-        let cmd = "bash -c '\(script.replacingOccurrences(of: "'", with: "'\\''"))' -- '\(jsonStr.replacingOccurrences(of: "'", with: "'\\''"))'"
-        let out = await execAllowFail(cmd, timeout: 15)
-        if out.status == 0, let data = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
-           let map = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
-            for idx in projectIndices {
-                let cid = enriched[idx].id
-                if let info = map[cid] {
-                    if let p = info["path"] as? String, !p.isEmpty {
-                        enriched[idx].projectPath = p
-                    }
-                    if let b = info["branch"] as? String, !b.isEmpty {
-                        enriched[idx].branch = b
-                    }
-                }
+        let meta = await fetchDockerProjectMeta(for: enriched)
+        for idx in enriched.indices {
+            if let info = meta[enriched[idx].id] {
+                if let p = info.path { enriched[idx].projectPath = p }
+                if let b = info.branch { enriched[idx].branch = b }
             }
         }
-
         return enriched
     }
 
@@ -2267,7 +2361,7 @@ PY
         return (accessPart, errorPart)
     }
 
-    func browseProjects(root: String, path: String) async throws -> (parent: String?, entries: [ProjectEntry]) {
+    func browseProjectsFast(root: String, path: String) async throws -> (parent: String?, entries: [ProjectEntry]) {
         let rootSafe = root.replacingOccurrences(of: "'", with: "'\\''")
         let pathSafe = path.replacingOccurrences(of: "'", with: "'\\''")
         let script = """
@@ -2276,17 +2370,43 @@ PY
         ROOT=${ROOT%/}
         if [ -n "$REL" ]; then DIR="$ROOT/$REL"; else DIR="$ROOT"; fi
         if [ ! -d "$DIR" ]; then echo 'ERR=not a directory'; exit 1; fi
-        echo "DIR=$DIR"
-        echo "REL=$REL"
         python3 - "$DIR" "$REL" "$ROOT" << 'PY'
-        import os, sys, json, subprocess
+        import os, sys, json
         dirpath, rel, root = sys.argv[1], sys.argv[2], sys.argv[3]
-        skip = {"node_modules",".git","dist","build","vendor",".next","coverage","__pycache__",".cache","tmp","temp","logs",".turbo",".venv","venv","serverLogs"}
-        def git(cmd, cwd):
-            try:
-                return subprocess.check_output(["git","-C",cwd]+cmd, stderr=subprocess.DEVNULL, timeout=4, text=True).strip()
-            except Exception:
-                return ""
+
+        def fast_git_branch(p):
+            hf = os.path.join(p, ".git", "HEAD")
+            if os.path.isfile(hf):
+                try:
+                    txt = open(hf, "r", errors="ignore").read().strip()
+                    if txt.startswith("ref: refs/heads/"):
+                        return txt[16:]
+                    if txt.startswith("ref: "):
+                        return txt[5:]
+                    if len(txt) >= 7:
+                        return txt[:7]
+                except Exception:
+                    pass
+            return ""
+
+        def fast_git_remote(p):
+            cf = os.path.join(p, ".git", "config")
+            if os.path.isfile(cf):
+                try:
+                    in_origin = False
+                    with open(cf, "r", errors="ignore") as f:
+                        for raw in f:
+                            line = raw.strip()
+                            if line.startswith("["):
+                                in_origin = (line.lower() == '[remote "origin"]')
+                            elif in_origin and line.lower().startswith("url"):
+                                pts = line.split("=", 1)
+                                if len(pts) == 2:
+                                    return pts[1].strip()
+                except Exception:
+                    pass
+            return ""
+
         def detect_stack(p):
             pkgp = os.path.join(p, "package.json")
             compose = any(os.path.isfile(os.path.join(p, f)) for f in ("docker-compose.yml","docker-compose.yaml","compose.yml","compose.yaml"))
@@ -2316,6 +2436,7 @@ PY
             if scripts.get("start") and (scripts.get("build") or scripts.get("start:prod")): return "node", "pm2"
             if scripts.get("build") and not scripts.get("start"): return "react", "static"
             return "node", "pm2"
+
         SETTINGS = {}
         try:
             sp = "/var/www/serverLogs/projects.json"
@@ -2325,24 +2446,14 @@ PY
             SETTINGS = {}
         if not isinstance(SETTINGS, dict):
             SETTINGS = {}
+
         entries = []
         try:
             names = sorted(os.listdir(dirpath))
         except Exception as e:
             print(json.dumps({"error": str(e)}))
             sys.exit(1)
-        dir_candidates = [os.path.join(dirpath, n) for n in names if os.path.isdir(os.path.join(dirpath, n))]
-        path_sizes = {}
-        if dir_candidates:
-            try:
-                cmd = ["du", "-sk"] + dir_candidates
-                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=4, text=True)
-                for line in out.splitlines():
-                    parts = line.split('\t', 1)
-                    if len(parts) == 2:
-                        path_sizes[parts[1].rstrip('/')] = int(parts[0]) * 1024
-            except Exception:
-                pass
+
         for name in names:
             if name.startswith('.') and name != '.git':
                 continue
@@ -2367,31 +2478,122 @@ PY
                 settings.update(local_meta)
 
             is_project = is_git or os.path.isfile(pkgp) or compose or bool(settings) or os.path.isfile(stt_file)
-
             if is_project:
-                branch = git(["rev-parse","--abbrev-ref","HEAD"], p) if is_git else ""
-                remote = git(["config","--get","remote.origin.url"], p) if is_git else ""
+                branch = fast_git_branch(p) if is_git else ""
+                remote = fast_git_remote(p) if is_git else ""
                 stack, typ = detect_stack(p)
                 if settings.get("runtime") in ("pm2","docker","static"):
                     typ = settings["runtime"]
                 pm2_target = settings.get("pm2Target") or ""
-                updated_at = git(["log","-1","--format=%cI"], p) if is_git else settings.get("updatedAt") or ""
-                entries.append({"id": gid, "name": name, "kind": "project", "type": typ, "stack": stack, "path": p, "relativePath": rel_p, "branch": branch, "remote": remote, "status": "unknown", "childCount": 0, "pm2Target": pm2_target, "updatedAt": updated_at, "storageBytes": path_sizes.get(p.rstrip('/'), 0)})
+                entries.append({"id": gid, "name": name, "kind": "project", "type": typ, "stack": stack, "path": p, "relativePath": rel_p, "branch": branch, "remote": remote, "status": "unknown", "childCount": 0, "pm2Target": pm2_target, "updatedAt": "", "storageBytes": 0})
             else:
-                try:
-                    child = len([x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x)) and x not in skip])
-                except Exception:
-                    child = 0
-                entries.append({"id": gid, "name": name, "kind": "folder", "type": "folder", "path": p, "relativePath": rel_p, "branch": "", "remote": "", "status": "running", "childCount": child, "storageBytes": path_sizes.get(p.rstrip('/'), 0)})
+                entries.append({"id": gid, "name": name, "kind": "folder", "type": "folder", "path": p, "relativePath": rel_p, "branch": "", "remote": "", "status": "running", "childCount": 0, "storageBytes": 0})
         print(json.dumps(entries))
         PY
         """
-        let result = await execAllowFail(script, timeout: 20)
+        let result = await execAllowFail(script, timeout: 15)
         if result.status != 0 {
             throw RemoteError.failed([result.stderr, result.stdout].joined(separator: "\n"))
         }
-        let jsonLine = result.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") })
-            .map(String.init) ?? result.stdout
+        return try parseProjectsListResult(result.stdout, path: path)
+    }
+
+    func fetchProjectDetails(root: String, path: String) async -> [String: ProjectBackgroundDetails] {
+        let rootSafe = root.replacingOccurrences(of: "'", with: "'\\''")
+        let pathSafe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        ROOT='\(rootSafe)'
+        REL='\(pathSafe)'
+        ROOT=${ROOT%/}
+        if [ -n "$REL" ]; then DIR="$ROOT/$REL"; else DIR="$ROOT"; fi
+        if [ ! -d "$DIR" ]; then exit 0; fi
+        python3 - "$DIR" "$REL" << 'PY' 2>/dev/null || true
+        import os, sys, json, subprocess
+        from concurrent.futures import ThreadPoolExecutor
+
+        dirpath, rel = sys.argv[1], sys.argv[2]
+        skip = {"node_modules",".git","dist","build","vendor",".next","coverage","__pycache__",".cache","tmp","temp","logs",".turbo",".venv","venv","serverLogs"}
+
+        try:
+            names = sorted(os.listdir(dirpath))
+        except Exception:
+            sys.exit(0)
+
+        targets = []
+        for name in names:
+            if name.startswith('.') and name != '.git':
+                continue
+            p = os.path.join(dirpath, name)
+            if os.path.isdir(p):
+                rel_p = name if not rel else rel.rstrip('/') + '/' + name
+                gid = rel_p.replace('/', '--')
+                targets.append((gid, p))
+
+        def git(cmd, cwd):
+            try:
+                return subprocess.check_output(["git","-C",cwd]+cmd, stderr=subprocess.DEVNULL, timeout=3, text=True).strip()
+            except Exception:
+                return ""
+
+        def inspect_one(item):
+            gid, p = item
+            storage = 0
+            try:
+                out = subprocess.check_output(["du", "-sk", p], stderr=subprocess.DEVNULL, timeout=5, text=True)
+                storage = int(out.split()[0]) * 1024
+            except Exception:
+                storage = 0
+
+            gitdir = os.path.join(p, '.git')
+            is_git_file = os.path.isfile(gitdir)
+            is_git = os.path.isdir(gitdir) or is_git_file
+            pkgp = os.path.join(p, "package.json")
+            compose = any(os.path.isfile(os.path.join(p, f)) for f in ("docker-compose.yml","docker-compose.yaml","compose.yml","compose.yaml"))
+            stt_file = os.path.join(p, ".stt-project.json")
+            is_project = is_git or os.path.isfile(pkgp) or compose or os.path.isfile(stt_file)
+
+            child_count = 0
+            branch = ""
+            remote = ""
+            if is_project:
+                if is_git_file:
+                    branch = git(["rev-parse","--abbrev-ref","HEAD"], p)
+                    remote = git(["config","--get","remote.origin.url"], p)
+            else:
+                try:
+                    child_count = len([x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x)) and x not in skip])
+                except Exception:
+                    child_count = 0
+            return (gid, {"storageBytes": storage, "childCount": child_count, "branch": branch, "remote": remote})
+
+        out = {}
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for gid, info in ex.map(inspect_one, targets):
+                out[gid] = info
+        print(json.dumps(out))
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 25)
+        guard result.status == 0,
+              let jsonLine = result.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }),
+              let data = String(jsonLine).data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+            return [:]
+        }
+        var out: [String: ProjectBackgroundDetails] = [:]
+        for (gid, row) in dict {
+            let storage = (row["storageBytes"] as? Int64) ?? (row["storageBytes"] as? Int).map(Int64.init) ?? 0
+            let child = (row["childCount"] as? Int) ?? 0
+            let br = (row["branch"] as? String) ?? ""
+            let rem = (row["remote"] as? String) ?? ""
+            out[gid] = ProjectBackgroundDetails(storageBytes: storage, childCount: child, branch: br, remote: rem)
+        }
+        return out
+    }
+
+    private func parseProjectsListResult(_ stdout: String, path: String) throws -> (parent: String?, entries: [ProjectEntry]) {
+        let jsonLine = stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") })
+            .map(String.init) ?? stdout
         guard let data = jsonLine.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw RemoteError.parse("Could not list projects")
@@ -2421,6 +2623,22 @@ PY
                 updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                 storageBytes: (row["storageBytes"] as? Int64) ?? (row["storageBytes"] as? Int).map(Int64.init) ?? Int64(String(describing: row["storageBytes"] ?? "0"))
             )
+        }
+        return (parent, entries)
+    }
+
+    func browseProjects(root: String, path: String) async throws -> (parent: String?, entries: [ProjectEntry]) {
+        async let fastTask = browseProjectsFast(root: root, path: path)
+        async let detailsTask = fetchProjectDetails(root: root, path: path)
+        var (parent, entries) = try await fastTask
+        let details = await detailsTask
+        for i in entries.indices {
+            if let d = details[entries[i].id] {
+                if d.storageBytes > 0 { entries[i].storageBytes = d.storageBytes }
+                if entries[i].kind == "folder" { entries[i].childCount = d.childCount }
+                if (entries[i].branch ?? "").isEmpty && !d.branch.isEmpty { entries[i].branch = d.branch }
+                if (entries[i].remote ?? "").isEmpty && !d.remote.isEmpty { entries[i].remote = d.remote }
+            }
         }
         return (parent, entries)
     }
@@ -4312,19 +4530,7 @@ PY
             }
 
             let rawSize = String(describing: row["Size"] ?? row["size"] ?? "").trimmingCharacters(in: .whitespaces)
-            var sizeBytes: Int64 = 0
-            var virtBytes: Int64 = 0
-            if !rawSize.isEmpty && rawSize != "0B" {
-                if rawSize.contains("(") {
-                    let parts = rawSize.components(separatedBy: "(")
-                    sizeBytes = Formatters.parseBytes(parts[0])
-                    if let start = rawSize.range(of: "virtual "), let end = rawSize.range(of: ")", range: start.upperBound..<rawSize.endIndex) {
-                        virtBytes = Formatters.parseBytes(String(rawSize[start.upperBound..<end.lowerBound]))
-                    }
-                } else {
-                    sizeBytes = Formatters.parseBytes(rawSize)
-                }
-            }
+            let parsedSize = parseDockerSizeString(rawSize)
 
             rows.append(DockerContainer(
                 id: id,
@@ -4340,12 +4546,29 @@ PY
                 composeProject: composeProj,
                 composeService: composeServ,
                 labels: labelsMap,
-                size: rawSize,
-                sizeBytes: sizeBytes,
-                virtualSizeBytes: virtBytes > 0 ? virtBytes : sizeBytes
+                size: parsedSize.size,
+                sizeBytes: parsedSize.sizeBytes,
+                virtualSizeBytes: parsedSize.virtualSizeBytes
             ))
         }
         return rows
+    }
+
+    private static func parseDockerSizeString(_ rawSize: String) -> (size: String, sizeBytes: Int64, virtualSizeBytes: Int64) {
+        var sizeBytes: Int64 = 0
+        var virtBytes: Int64 = 0
+        if !rawSize.isEmpty && rawSize != "0B" {
+            if rawSize.contains("(") {
+                let parts = rawSize.components(separatedBy: "(")
+                sizeBytes = Formatters.parseBytes(parts[0])
+                if let start = rawSize.range(of: "virtual "), let end = rawSize.range(of: ")", range: start.upperBound..<rawSize.endIndex) {
+                    virtBytes = Formatters.parseBytes(String(rawSize[start.upperBound..<end.lowerBound]))
+                }
+            } else {
+                sizeBytes = Formatters.parseBytes(rawSize)
+            }
+        }
+        return (rawSize, sizeBytes, virtBytes > 0 ? virtBytes : sizeBytes)
     }
 
     private static func parseDockerImages(_ text: String) -> [DockerImageInfo] {

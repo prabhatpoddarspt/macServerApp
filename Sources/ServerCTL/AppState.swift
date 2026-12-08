@@ -202,6 +202,14 @@ final class AppState: ObservableObject {
     @Published var dashboardRamHistory: [Double] = []
     @Published var lastCleanResult: SystemCleanResult?
     @Published var isCleaningSystem = false
+
+    // MARK: - Cached Tab Data (Instant Load + Background Refresh)
+    @Published var cachedPM2Processes: [PM2Process] = []
+    @Published var cachedPM2Disk: PM2DiskUsage = PM2DiskUsage()
+    @Published var cachedDockerContainers: [DockerContainer] = []
+    @Published var cachedDockerImages: [DockerImageInfo] = []
+    @Published var cachedDockerDisk: DockerDiskUsage = DockerDiskUsage()
+    @Published var cachedProjectsByPath: [String: (parent: String?, entries: [ProjectEntry])] = [:]
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
     let terminalJobs = TerminalJobCenter()
@@ -407,6 +415,7 @@ final class AppState: ObservableObject {
             }
             sudoActive = session.isSudo
             isConnected = true
+            clearTabCaches()
             page = .dashboard
             mongoAvailable = false
             valkeyAvailable = false
@@ -449,6 +458,7 @@ final class AppState: ObservableObject {
         healthHistory = []
         dashboardCpuHistory = []
         dashboardRamHistory = []
+        clearTabCaches()
         page = .dashboard
         if !quiet {
             log("SSH disconnected", status: .success)
@@ -903,7 +913,56 @@ final class AppState: ObservableObject {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         projectsRoot = trimmed.isEmpty ? "/var/www" : trimmed
         UserDefaults.standard.set(projectsRoot, forKey: "stt.projectsRoot")
+        cachedProjectsByPath = [:]
         showToast("Projects root updated to \(projectsRoot)")
+    }
+
+    func clearTabCaches() {
+        cachedPM2Processes = []
+        cachedPM2Disk = PM2DiskUsage()
+        cachedDockerContainers = []
+        cachedDockerImages = []
+        cachedDockerDisk = DockerDiskUsage()
+        cachedProjectsByPath = [:]
+    }
+
+    @discardableResult
+    func mergeCachedDocker(_ fresh: [DockerContainer]) -> [DockerContainer] {
+        let prevById = Dictionary(cachedDockerContainers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let prevByName = Dictionary(cachedDockerContainers.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        var merged = fresh
+        for i in merged.indices {
+            if let prev = prevById[merged[i].id] ?? prevByName[merged[i].name] {
+                if merged[i].status == "running" {
+                    if merged[i].cpu == 0 { merged[i].cpu = prev.cpu }
+                    if merged[i].memory == 0 { merged[i].memory = prev.memory }
+                }
+                if (merged[i].projectPath ?? "").isEmpty { merged[i].projectPath = prev.projectPath }
+                if (merged[i].branch ?? "").isEmpty { merged[i].branch = prev.branch }
+                if merged[i].size.isEmpty { merged[i].size = prev.size }
+                if merged[i].sizeBytes == 0 { merged[i].sizeBytes = prev.sizeBytes }
+                if merged[i].virtualSizeBytes == 0 { merged[i].virtualSizeBytes = prev.virtualSizeBytes }
+            }
+        }
+        cachedDockerContainers = merged
+        return merged
+    }
+
+    @discardableResult
+    func mergeCachedPM2(_ fresh: [PM2Process]) -> [PM2Process] {
+        let prevById = Dictionary(cachedPM2Processes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let prevByName = Dictionary(cachedPM2Processes.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        var merged = fresh
+        for i in merged.indices {
+            if let prev = prevById[merged[i].id] ?? prevByName[merged[i].name] {
+                if merged[i].branch.isEmpty { merged[i].branch = prev.branch }
+                if merged[i].port.isEmpty { merged[i].port = prev.port }
+                if merged[i].logBytes == 0 { merged[i].logBytes = prev.logBytes }
+                if merged[i].storageBytes == 0 { merged[i].storageBytes = prev.storageBytes }
+            }
+        }
+        cachedPM2Processes = merged
+        return merged
     }
 
     func runDiagnostics() async -> ServerDiagnosticResult? {

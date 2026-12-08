@@ -7,6 +7,9 @@ struct PM2View: View {
     @State private var processes: [PM2Process] = []
     @State private var error: String?
     @State private var loading = true
+    @State private var backgroundSyncing = false
+    @State private var loadGeneration = 0
+    @State private var activeLoadTask: Task<Void, Never>?
     @State private var busyOps: Set<String> = []
     @State private var logSource = ""
     @State private var logMode = "all" // "all", "err", "out"
@@ -131,8 +134,11 @@ struct PM2View: View {
                             STTButton(title: "Logs", symbol: "doc.text", kind: .outline) {
                                 openLogs(logSource)
                             }
+                            if backgroundSyncing && !loading {
+                                SyncingPill()
+                            }
                             STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
-                                Task { await load() }
+                                triggerLoad()
                             }
                         }
                     )
@@ -428,6 +434,7 @@ struct PM2View: View {
             }
         }
         .task { await load() }
+        .onDisappear { activeLoadTask?.cancel() }
         .alert("Delete PM2 process?", isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
@@ -1185,23 +1192,99 @@ struct PM2View: View {
         }
     }
 
+    private func triggerLoad() {
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { await load() }
+    }
+
     private func load() async {
-        loading = true
-        defer { loading = false }
-        async let diskTask: Void = loadDisk()
+        loadGeneration += 1
+        let gen = loadGeneration
+
+        if processes.isEmpty && !app.cachedPM2Processes.isEmpty {
+            processes = app.cachedPM2Processes
+            if app.cachedPM2Disk.totalBytes > 0 || app.cachedPM2Disk.junkBytes > 0 {
+                disk = app.cachedPM2Disk
+            }
+            loading = false
+        } else {
+            loading = processes.isEmpty
+        }
+
+        backgroundSyncing = true
+        defer {
+            if loadGeneration == gen {
+                loading = false
+                backgroundSyncing = false
+            }
+        }
+
         do {
-            processes = try await app.session.fetchPM2()
+            let fastList = try await app.session.fetchPM2Fast()
+            guard !Task.isCancelled, loadGeneration == gen else { return }
+
+            let mergedList = app.mergeCachedPM2(fastList)
+            processes = mergedList
             error = nil
+            loading = false
+
+            let uniqueCwds = Array(Set(mergedList.map(\.cwd).filter { !$0.isEmpty }))
+            let session = app.session
+
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let meta = await session.fetchPM2QuickMetadata()
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        for i in processes.indices {
+                            let p = processes[i]
+                            if let m = meta.byId[p.id] ?? meta.byName[p.name] {
+                                if !m.branch.isEmpty { processes[i].branch = m.branch }
+                                if !m.port.isEmpty { processes[i].port = m.port }
+                                let oldLog = processes[i].logBytes
+                                processes[i].logBytes = m.logBytes
+                                if processes[i].storageBytes > 0 {
+                                    let dirOnly = max(0, processes[i].storageBytes - oldLog)
+                                    processes[i].storageBytes = dirOnly + m.logBytes
+                                } else if m.logBytes > 0 {
+                                    processes[i].storageBytes = m.logBytes
+                                }
+                            }
+                        }
+                        app.cachedPM2Processes = processes
+                    }
+                }
+
+                group.addTask {
+                    let storage = await session.fetchPM2Storage(cwds: uniqueCwds)
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        for i in processes.indices {
+                            let cwd = processes[i].cwd
+                            if let dirBytes = storage[cwd], dirBytes > 0 {
+                                processes[i].storageBytes = dirBytes + processes[i].logBytes
+                            }
+                        }
+                        app.cachedPM2Processes = processes
+                    }
+                }
+
+                group.addTask {
+                    await loadDisk()
+                }
+            }
         } catch {
+            guard !Task.isCancelled, loadGeneration == gen else { return }
             self.error = error.localizedDescription
         }
-        await diskTask
     }
 
     private func loadDisk() async {
         loadingDisk = true
         defer { loadingDisk = false }
-        disk = await app.session.fetchPM2DiskUsage()
+        let fetched = await app.session.fetchPM2DiskUsage()
+        disk = fetched
+        app.cachedPM2Disk = fetched
     }
 
     private func savePM2State() async {
@@ -1268,6 +1351,9 @@ struct DockerView: View {
     @State private var images: [DockerImageInfo] = []
     @State private var error: String?
     @State private var loading = true
+    @State private var backgroundSyncing = false
+    @State private var loadGeneration = 0
+    @State private var activeLoadTask: Task<Void, Never>?
     @State private var busy: String?
     @State private var logSource = ""
     @State private var showLogs = false
@@ -1404,8 +1490,11 @@ struct DockerView: View {
                             STTButton(title: "Logs", symbol: "doc.text", kind: .outline) {
                                 openLogs(logSource)
                             }
+                            if backgroundSyncing && !loading {
+                                SyncingPill()
+                            }
                             STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
-                                Task { await load() }
+                                triggerLoad()
                             }
                         }
                     )
@@ -1698,6 +1787,7 @@ struct DockerView: View {
             }
         }
         .task { await load() }
+        .onDisappear { activeLoadTask?.cancel() }
         .alert("Delete container?", isPresented: Binding(
             get: { pendingDeleteContainer != nil },
             set: { if !$0 { pendingDeleteContainer = nil } }
@@ -2969,27 +3059,124 @@ echo "==> \(c.name) updated and restarted!"
         showLogs = true
     }
 
+    private func triggerLoad() {
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { await load() }
+    }
+
     private func load() async {
-        loading = true
-        defer { loading = false }
-        async let imageList = app.session.fetchDockerImageList()
-        async let disk = app.session.fetchDockerDiskUsage()
-        do {
-            containers = try await app.session.fetchDocker()
-            error = nil
+        loadGeneration += 1
+        let gen = loadGeneration
+
+        if containers.isEmpty && !app.cachedDockerContainers.isEmpty {
+            containers = app.cachedDockerContainers
             app.setMongoAvailable(from: containers)
             app.setValkeyAvailable(from: containers)
+            loading = false
+        } else {
+            loading = containers.isEmpty
+        }
+        if images.isEmpty && !app.cachedDockerImages.isEmpty {
+            images = app.cachedDockerImages
+        }
+        if diskUsage.raw.isEmpty && !app.cachedDockerDisk.raw.isEmpty {
+            diskUsage = app.cachedDockerDisk
+        }
+
+        backgroundSyncing = true
+        defer {
+            if loadGeneration == gen {
+                loading = false
+                backgroundSyncing = false
+            }
+        }
+
+        do {
+            let fastContainers = try await app.session.fetchDockerFast()
+            guard !Task.isCancelled, loadGeneration == gen else { return }
+
+            let merged = app.mergeCachedDocker(fastContainers)
+            containers = merged
+            error = nil
+            app.setMongoAvailable(from: merged)
+            app.setValkeyAvailable(from: merged)
+            loading = false
+
+            let session = app.session
+
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let stats = await session.fetchDockerStats()
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        for i in containers.indices {
+                            let c = containers[i]
+                            if c.status == "running", let st = stats[c.id] ?? stats[c.name] {
+                                containers[i].cpu = st.0
+                                containers[i].memory = st.1
+                            } else if c.status != "running" {
+                                containers[i].cpu = 0
+                                containers[i].memory = 0
+                            }
+                        }
+                        app.cachedDockerContainers = containers
+                    }
+                }
+
+                group.addTask {
+                    let meta = await session.fetchDockerProjectMeta(for: merged)
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        for i in containers.indices {
+                            if let info = meta[containers[i].id] {
+                                if let p = info.path { containers[i].projectPath = p }
+                                if let b = info.branch { containers[i].branch = b }
+                            }
+                        }
+                        app.cachedDockerContainers = containers
+                    }
+                }
+
+                group.addTask {
+                    let sizes = await session.fetchDockerSizes()
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        for i in containers.indices {
+                            if let s = sizes[containers[i].id] {
+                                containers[i].size = s.size
+                                containers[i].sizeBytes = s.sizeBytes
+                                containers[i].virtualSizeBytes = s.virtualSizeBytes
+                            }
+                        }
+                        app.cachedDockerContainers = containers
+                    }
+                }
+
+                group.addTask {
+                    let fetchedImages = await session.fetchDockerImageList()
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen else { return }
+                        images = fetchedImages
+                        app.cachedDockerImages = fetchedImages
+                    }
+                }
+
+                group.addTask {
+                    await loadDisk()
+                }
+            }
         } catch {
+            guard !Task.isCancelled, loadGeneration == gen else { return }
             self.error = error.localizedDescription
         }
-        images = await imageList
-        diskUsage = await disk
     }
 
     private func loadDisk() async {
         loadingDisk = true
         defer { loadingDisk = false }
-        diskUsage = await app.session.fetchDockerDiskUsage()
+        let fetched = await app.session.fetchDockerDiskUsage()
+        diskUsage = fetched
+        app.cachedDockerDisk = fetched
     }
 
     private func inspectContainer(_ id: String) async {

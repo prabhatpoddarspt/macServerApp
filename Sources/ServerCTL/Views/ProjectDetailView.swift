@@ -1120,11 +1120,15 @@ struct ProjectDetailView: View {
         loadingOpenableProjects = true
         defer { loadingOpenableProjects = false }
         do {
-            let result = try await app.session.browseProjects(root: app.projectsRoot, path: "")
+            async let resultTask = app.session.browseProjectsFast(root: app.projectsRoot, path: "")
+            async let pm2Task = app.session.fetchPM2Fast()
+            async let dockerTask = app.session.fetchDockerFast()
+
+            let result = try await resultTask
             var list = result.entries.filter { $0.kind == "project" }
 
-            let pm2 = (try? await app.session.fetchPM2()) ?? []
-            let docker = (try? await app.session.fetchDocker()) ?? []
+            let pm2 = (try? await pm2Task) ?? app.cachedPM2Processes
+            let docker = (try? await dockerTask) ?? app.cachedDockerContainers
 
             // Add PM2 processes that have a cwd outside browseProjects or custom projects
             for p in pm2 {
@@ -1205,22 +1209,20 @@ struct ProjectDetailView: View {
         if currentFilesPath.isEmpty || !currentFilesPath.hasPrefix(project.path) {
             currentFilesPath = project.path
         }
-        do {
-            var pm2: [PM2Process] = []
-            var docker: [DockerContainer] = []
-            pm2 = (try? await app.session.fetchPM2()) ?? []
-            docker = (try? await app.session.fetchDocker()) ?? []
-            project.applyRuntime(pm2: pm2, docker: docker)
-            logSource = project.pm2Target ?? project.dockerName ?? ""
+        async let pm2Task = app.session.fetchPM2Fast()
+        async let dockerTask = app.session.fetchDockerFast()
+        async let scripts = app.session.fetchProjectScripts(path: project.path)
+        async let shScripts = app.session.fetchProjectShellScripts(path: project.path)
+        async let commits = app.session.fetchGitCommits(path: project.path)
 
-            // Async load scripts and commits
-            async let scripts = app.session.fetchProjectScripts(path: project.path)
-            async let shScripts = app.session.fetchProjectShellScripts(path: project.path)
-            async let commits = app.session.fetchGitCommits(path: project.path)
-            self.projectScripts = await scripts
-            self.shellScripts = await shScripts
-            self.gitCommits = await commits
-        }
+        let pm2 = (try? await pm2Task) ?? app.cachedPM2Processes
+        let docker = (try? await dockerTask) ?? app.cachedDockerContainers
+        project.applyRuntime(pm2: pm2, docker: docker)
+        logSource = project.pm2Target ?? project.dockerName ?? ""
+
+        self.projectScripts = await scripts
+        self.shellScripts = await shScripts
+        self.gitCommits = await commits
     }
 
     private func runPingHealth() async {

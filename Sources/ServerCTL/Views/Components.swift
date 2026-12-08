@@ -991,3 +991,21 @@ struct MiniMetricBar: View {
     }
 }
 
+struct SyncingPill: View {
+    var text: String = "Updating…"
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text(text)
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc400)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(STT.zinc900)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+}
+

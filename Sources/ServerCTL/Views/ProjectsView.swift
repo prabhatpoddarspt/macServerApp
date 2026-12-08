@@ -12,6 +12,9 @@ struct ProjectsView: View {
     @State private var entries: [ProjectEntry] = []
     @State private var error: String?
     @State private var loading = true
+    @State private var backgroundSyncing = false
+    @State private var loadGeneration = 0
+    @State private var activeLoadTask: Task<Void, Never>?
     @State private var busy: String?
     @State private var showToken = false
     @State private var showAdd = false
@@ -231,6 +234,9 @@ struct ProjectsView: View {
                 await selectProjectByIdOrPath(pid)
             }
         }
+        .onDisappear {
+            activeLoadTask?.cancel()
+        }
         .onAppear {
             if let entry = app.selectedProjectEntry {
                 self.selected = entry
@@ -287,8 +293,11 @@ struct ProjectsView: View {
                         ) {
                             showToken = true
                         }
+                        if backgroundSyncing && !loading {
+                            SyncingPill()
+                        }
                         STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
-                            Task { await load() }
+                            triggerLoad()
                         }
                         STTButton(title: "Add project", symbol: "plus", kind: .primary) {
                             showAdd = true
@@ -582,20 +591,72 @@ struct ProjectsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    private func triggerLoad() {
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { await load() }
+    }
+
     private func load() async {
-        loading = true
-        defer { loading = false }
+        loadGeneration += 1
+        let gen = loadGeneration
+        let targetPath = path
+
+        if let cached = app.cachedProjectsByPath[targetPath], !cached.entries.isEmpty {
+            parent = cached.parent
+            var hydrated = cached.entries
+            if !app.cachedPM2Processes.isEmpty || !app.cachedDockerContainers.isEmpty {
+                for i in hydrated.indices {
+                    hydrated[i].applyRuntime(pm2: app.cachedPM2Processes, docker: app.cachedDockerContainers)
+                }
+            }
+            entries = hydrated
+            loading = false
+        } else {
+            if entries.first?.relativePath.contains("/") != targetPath.contains("/") || (!targetPath.isEmpty && entries.allSatisfy { !$0.relativePath.hasPrefix(targetPath + "/") }) {
+                entries = []
+            }
+            loading = entries.isEmpty
+        }
+
+        backgroundSyncing = true
+        defer {
+            if loadGeneration == gen {
+                loading = false
+                backgroundSyncing = false
+            }
+        }
+
         do {
-            let result = try await app.session.browseProjects(root: app.projectsRoot, path: path)
+            let result = try await app.session.browseProjectsFast(root: app.projectsRoot, path: targetPath)
+            guard !Task.isCancelled, loadGeneration == gen, self.path == targetPath else { return }
+
             parent = result.parent
             var list = result.entries
-            let pm2 = (try? await app.session.fetchPM2()) ?? []
-            let docker = (try? await app.session.fetchDocker()) ?? []
+            let configuredPm2Targets = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.pm2Target) })
+
+            let prevSource = app.cachedProjectsByPath[targetPath]?.entries ?? entries
+            let prevById = Dictionary(prevSource.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for i in list.indices {
-                list[i].applyRuntime(pm2: pm2, docker: docker)
+                if let prev = prevById[list[i].id] {
+                    if (list[i].storageBytes ?? 0) == 0, let prevBytes = prev.storageBytes, prevBytes > 0 {
+                        list[i].storageBytes = prevBytes
+                    }
+                    if list[i].kind == "folder" && list[i].childCount == 0 && prev.childCount > 0 {
+                        list[i].childCount = prev.childCount
+                    }
+                    if (list[i].branch ?? "").isEmpty { list[i].branch = prev.branch }
+                    if (list[i].remote ?? "").isEmpty { list[i].remote = prev.remote }
+                }
+                if !app.cachedPM2Processes.isEmpty || !app.cachedDockerContainers.isEmpty {
+                    list[i].applyRuntime(pm2: app.cachedPM2Processes, docker: app.cachedDockerContainers)
+                }
             }
+
             entries = list
+            app.cachedProjectsByPath[targetPath] = (result.parent, list)
             error = nil
+            loading = false
+
             if let selected, let updated = list.first(where: { $0.id == selected.id }) {
                 self.selected = updated
             }
@@ -603,8 +664,88 @@ struct ProjectsView: View {
                 self.selected = target
                 app.selectedProjectId = nil
             }
+
+            let session = app.session
+            let root = app.projectsRoot
+            let parentVal = result.parent
+
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let pm2 = (try? await session.fetchPM2Fast()) ?? []
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen, self.path == targetPath else { return }
+                        let mergedPm2 = app.mergeCachedPM2(pm2)
+                        reapplyRuntime(
+                            pm2: mergedPm2,
+                            docker: app.cachedDockerContainers,
+                            configuredPm2Targets: configuredPm2Targets,
+                            targetPath: targetPath,
+                            parentVal: parentVal
+                        )
+                    }
+                }
+
+                group.addTask {
+                    let docker = (try? await session.fetchDockerFast()) ?? []
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen, self.path == targetPath else { return }
+                        let mergedDocker = app.mergeCachedDocker(docker)
+                        reapplyRuntime(
+                            pm2: app.cachedPM2Processes,
+                            docker: mergedDocker,
+                            configuredPm2Targets: configuredPm2Targets,
+                            targetPath: targetPath,
+                            parentVal: parentVal
+                        )
+                    }
+                }
+
+                group.addTask {
+                    let details = await session.fetchProjectDetails(root: root, path: targetPath)
+                    await MainActor.run {
+                        guard !Task.isCancelled, loadGeneration == gen, self.path == targetPath else { return }
+                        for i in entries.indices {
+                            if let d = details[entries[i].id] {
+                                if d.storageBytes > 0 { entries[i].storageBytes = d.storageBytes }
+                                if entries[i].kind == "folder" { entries[i].childCount = d.childCount }
+                                if (entries[i].branch ?? "").isEmpty && !d.branch.isEmpty { entries[i].branch = d.branch }
+                                if (entries[i].remote ?? "").isEmpty && !d.remote.isEmpty { entries[i].remote = d.remote }
+                            }
+                        }
+                        app.cachedProjectsByPath[targetPath] = (parentVal, entries)
+                        if let selected, let updated = entries.first(where: { $0.id == selected.id }) {
+                            self.selected = updated
+                        }
+                    }
+                }
+            }
         } catch {
+            guard !Task.isCancelled, loadGeneration == gen else { return }
             self.error = error.localizedDescription
+        }
+    }
+
+    private func reapplyRuntime(
+        pm2: [PM2Process],
+        docker: [DockerContainer],
+        configuredPm2Targets: [String: String?],
+        targetPath: String,
+        parentVal: String?
+    ) {
+        for i in entries.indices where entries[i].kind == "project" {
+            entries[i].status = "unknown"
+            entries[i].pm2Name = nil
+            entries[i].dockerName = nil
+            entries[i].memory = nil
+            entries[i].pm2Uptime = nil
+            entries[i].pm2Restarts = nil
+            entries[i].pm2StartedAt = nil
+            entries[i].pm2Target = configuredPm2Targets[entries[i].id] ?? nil
+            entries[i].applyRuntime(pm2: pm2, docker: docker)
+        }
+        app.cachedProjectsByPath[targetPath] = (parentVal, entries)
+        if let selected, let updated = entries.first(where: { $0.id == selected.id }) {
+            self.selected = updated
         }
     }
 
