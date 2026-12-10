@@ -331,15 +331,15 @@ struct AddProjectWizard: View {
                 }
             }
 
-            TextEditor(text: $envText)
-                .font(STT.mono)
-                .foregroundStyle(STT.zinc200)
-                .scrollContentBackground(.hidden)
-                .padding(10)
-                .frame(minHeight: 220)
-                .background(STT.zinc900)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            CodeEditorView(
+                text: $envText,
+                language: .env,
+                fontSize: 12,
+                showLineNumbers: true
+            )
+            .frame(minHeight: 220)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
 
             HStack(spacing: 12) {
                 Toggle("Fallback to .env.example if .env is left blank", isOn: $copyEnvExampleIfEmpty)

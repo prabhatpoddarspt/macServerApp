@@ -118,6 +118,7 @@ final class AppState: ObservableObject {
     @Published var terminalFontSize: Double = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
     @Published var refreshInterval: Int = UserDefaults.standard.object(forKey: "stt.refreshInterval") == nil ? 5 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
     @Published var pendingTerminalCommand: String = ""
+    @Published var pendingTerminalDirectory: String? = nil
     @Published var defaultShell: String = UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash"
     @Published var autoScrollTerminal: Bool = UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal")
 
@@ -202,6 +203,12 @@ final class AppState: ObservableObject {
     @Published var dashboardRamHistory: [Double] = []
     @Published var lastCleanResult: SystemCleanResult?
     @Published var isCleaningSystem = false
+
+    // MARK: - Swap & Storage State
+    @Published var swapOverview: SwapOverview?
+    @Published var loadingSwapOverview: Bool = false
+    @Published var storageOverview: StorageOverview?
+    @Published var loadingStorageOverview: Bool = false
 
     // MARK: - Cached Tab Data (Instant Load + Background Refresh)
     @Published var cachedPM2Processes: [PM2Process] = []
@@ -695,9 +702,21 @@ final class AppState: ObservableObject {
         page = .benchmark
     }
 
-    func openTerminal(initialCommand: String = "") {
+    func openTerminal(workingDirectory: String? = nil, initialCommand: String = "") {
+        pendingTerminalDirectory = workingDirectory
         pendingTerminalCommand = initialCommand
         page = .terminal
+    }
+
+    func openNativeTerminal(workingDirectory: String? = nil) {
+        NativeTerminalLauncher.launch(
+            host: host,
+            port: port,
+            username: username,
+            workingDirectory: workingDirectory,
+            controlPath: session.activeControlPath,
+            keyPath: authMethod == .pemKey ? keyPath : nil
+        )
     }
 
     func openTaskManager() {
@@ -714,6 +733,11 @@ final class AppState: ObservableObject {
 
     func openSecurity() {
         settingsTab = .security
+        page = .settings
+    }
+
+    func openStorage() {
+        settingsTab = .storage
         page = .settings
     }
 
@@ -2261,6 +2285,110 @@ final class AppState: ObservableObject {
             log("Deep clean failed: \(error.localizedDescription)", status: .failure)
             showToast(error.localizedDescription, isError: true)
             return fail
+        }
+    }
+
+    // MARK: - Swap Memory & Automatic Disk Expansion
+
+    func refreshSwapOverview() async {
+        guard isConnected else { return }
+        loadingSwapOverview = true
+        defer { loadingSwapOverview = false }
+        do {
+            swapOverview = try await session.fetchSwapOverview()
+        } catch {
+            showToast("Failed to inspect swap: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func addSwapMemory(
+        sizeMB: Int,
+        path: String = "/swapfile",
+        persistFstab: Bool = true,
+        swappiness: Int? = nil,
+        replaceExisting: Bool = false
+    ) async -> SwapOperationResult {
+        guard isConnected else {
+            return SwapOperationResult(success: false, message: "Not connected to server")
+        }
+        do {
+            let res = try await session.addSwapMemory(
+                sizeMB: sizeMB,
+                path: path,
+                persistFstab: persistFstab,
+                swappiness: swappiness,
+                replaceExisting: replaceExisting
+            )
+            log(res.message, status: .success)
+            showToast(res.message)
+            await refreshSwapOverview()
+            return res
+        } catch {
+            log("Failed to add swap: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return SwapOperationResult(success: false, message: error.localizedDescription)
+        }
+    }
+
+    func removeSwapMemory(path: String) async -> SwapOperationResult {
+        guard isConnected else {
+            return SwapOperationResult(success: false, message: "Not connected to server")
+        }
+        do {
+            let res = try await session.removeSwapMemory(path: path)
+            log(res.message, status: .success)
+            showToast(res.message)
+            await refreshSwapOverview()
+            return res
+        } catch {
+            log("Failed to remove swap: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return SwapOperationResult(success: false, message: error.localizedDescription)
+        }
+    }
+
+    func updateSwappiness(_ value: Int) async -> SwapOperationResult {
+        guard isConnected else {
+            return SwapOperationResult(success: false, message: "Not connected to server")
+        }
+        do {
+            let res = try await session.setSwappiness(value)
+            log(res.message, status: .success)
+            showToast(res.message)
+            await refreshSwapOverview()
+            return res
+        } catch {
+            log("Failed to set swappiness: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return SwapOperationResult(success: false, message: error.localizedDescription)
+        }
+    }
+
+    func refreshStorageOverview(rescan: Bool = false) async {
+        guard isConnected else { return }
+        loadingStorageOverview = true
+        defer { loadingStorageOverview = false }
+        do {
+            storageOverview = try await session.fetchStorageOverview(rescan: rescan)
+        } catch {
+            showToast("Failed to inspect storage: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func autoExpandStorage(mountPoint: String? = "/") async -> StorageExpandResult {
+        guard isConnected else {
+            return StorageExpandResult(success: false, message: "Not connected to server")
+        }
+        do {
+            let res = try await session.autoExpandStorage(mountPoint: mountPoint)
+            log(res.message, status: .success)
+            showToast(res.message)
+            await refreshStorageOverview(rescan: false)
+            return res
+        } catch {
+            log("Storage expansion failed: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return StorageExpandResult(success: false, message: error.localizedDescription)
         }
     }
 }

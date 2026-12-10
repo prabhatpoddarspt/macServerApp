@@ -243,14 +243,20 @@ struct NginxView: View {
 
                                 switch activeTab {
                                 case .editor:
-                                    TextEditor(text: $editor)
-                                        .font(STT.mono)
-                                        .scrollContentBackground(.hidden)
-                                        .foregroundStyle(STT.zinc200)
-                                        .frame(minHeight: 400)
-                                        .padding(8)
-                                        .background(STT.zinc900)
-                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                                    CodeEditorView(
+                                        text: $editor,
+                                        language: .nginx,
+                                        fontSize: 12,
+                                        showLineNumbers: true,
+                                        onSave: {
+                                            if dirty && selected != nil && !saving {
+                                                Task { await save(false) }
+                                            }
+                                        }
+                                    )
+                                    .frame(minHeight: 400)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
 
                                 case .ssl:
                                     sslManagementView

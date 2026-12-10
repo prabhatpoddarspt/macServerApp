@@ -16,6 +16,10 @@ struct FileEditorSheet: View {
         content != originalContent
     }
     
+    private var detectedLanguage: CodeLanguage {
+        CodeLanguage.detect(filename: file.name, path: file.path)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header bar
@@ -81,19 +85,36 @@ struct FileEditorSheet: View {
                             .foregroundStyle(STT.zinc500)
                     }
                 } else {
-                    TextEditor(text: $content)
-                        .font(STT.monoSm)
-                        .foregroundStyle(STT.zinc200)
-                        .scrollContentBackground(.hidden)
-                        .padding(12)
+                    CodeEditorView(
+                        text: $content,
+                        language: detectedLanguage,
+                        fontSize: 12,
+                        showLineNumbers: true,
+                        backgroundColor: NSColor(red: 12 / 255, green: 12 / 255, blue: 14 / 255, alpha: 1),
+                        onSave: {
+                            if hasChanges && !saving && !loading {
+                                Task { await saveFile() }
+                            }
+                        }
+                    )
                 }
             }
             
             // Footer status bar
-            HStack {
+            HStack(spacing: 12) {
+                Text(detectedLanguage.displayName)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(STT.cyan.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                 Text("\(content.components(separatedBy: .newlines).count) lines")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
+                Text("⌘/ Comment · ⌘S Save · ⌘F Find")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc600)
                 Spacer()
                 Text(Formatters.bytes(Int64(content.utf8.count)))
                     .font(STT.monoXs)

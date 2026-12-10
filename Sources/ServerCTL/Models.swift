@@ -1747,3 +1747,71 @@ struct ServerSetupItem: Identifiable, Equatable {
     var updateCommand: String? = nil
     var isChecking: Bool = false
 }
+
+// MARK: - Swap & Storage Expansion Models
+
+struct SwapDeviceEntry: Identifiable, Equatable, Hashable {
+    var id: String { name }
+    var name: String
+    var type: String
+    var sizeBytes: Int64
+    var usedBytes: Int64
+    var priority: Int
+    var isPersistedInFstab: Bool
+}
+
+struct SwapOverview: Equatable {
+    var totalBytes: Int64 = 0
+    var usedBytes: Int64 = 0
+    var freeBytes: Int64 = 0
+    var swappiness: Int = 60
+    var rootAvailableBytes: Int64 = 0
+    var entries: [SwapDeviceEntry] = []
+}
+
+struct SwapOperationResult: Equatable {
+    var success: Bool
+    var message: String
+    var logs: [String] = []
+}
+
+struct DiskPartitionInfo: Identifiable, Equatable, Hashable {
+    var id: String { "\(mountPoint)_\(device)" }
+    var mountPoint: String
+    var device: String
+    var parentDisk: String
+    var fsType: String
+    var totalBytes: Int64
+    var usedBytes: Int64
+    var availBytes: Int64
+    var usePercent: Double
+    var diskSizeBytes: Int64
+    var partSizeBytes: Int64
+    var unallocatedBytes: Int64
+    var isLVM: Bool
+    var canExpand: Bool
+}
+
+struct PhysicalDiskInfo: Identifiable, Equatable, Hashable {
+    var id: String { name }
+    var name: String
+    var sizeBytes: Int64
+    var model: String
+    var partitionsCount: Int
+    var unallocatedBytes: Int64
+}
+
+struct StorageOverview: Equatable {
+    var partitions: [DiskPartitionInfo] = []
+    var physicalDisks: [PhysicalDiskInfo] = []
+    var hasLVM: Bool = false
+    var hasGrowpart: Bool = false
+}
+
+struct StorageExpandResult: Equatable {
+    var success: Bool
+    var message: String
+    var beforeBytes: Int64 = 0
+    var afterBytes: Int64 = 0
+    var logs: [String] = []
+}

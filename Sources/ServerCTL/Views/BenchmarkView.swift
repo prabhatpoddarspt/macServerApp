@@ -461,12 +461,15 @@ struct BenchmarkView: View {
                             Text("JSON Body Payload")
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.zinc400)
-                            TextEditor(text: $synthConfig.bodyPayload)
-                                .font(STT.monoXs)
-                                .frame(height: 60)
-                                .padding(4)
-                                .background(STT.zinc900)
-                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                            CodeEditorView(
+                                text: $synthConfig.bodyPayload,
+                                language: .json,
+                                fontSize: 11,
+                                showLineNumbers: false
+                            )
+                            .frame(height: 60)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                         }
                     }
                 }

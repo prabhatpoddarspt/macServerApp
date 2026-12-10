@@ -679,7 +679,7 @@ struct ProjectDetailView: View {
                     Text("Environment Configuration (.env)")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(STT.zinc100)
-                    Text("\(project.path)/.env")
+                    Text("\(project.path)/.env · ⌘/ Comment · ⌘S Save")
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc500)
                 }
@@ -728,14 +728,19 @@ struct ProjectDetailView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             if let envError { ErrorBanner(text: envError) }
-            TextEditor(text: $envText)
-                .font(STT.mono)
-                .foregroundStyle(STT.zinc200)
-                .scrollContentBackground(.hidden)
-                .padding(10)
-                .background(STT.zinc900)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            CodeEditorView(
+                text: $envText,
+                language: .env,
+                fontSize: 12,
+                showLineNumbers: true,
+                onSave: {
+                    if envText != envSaved && !envBusy {
+                        Task { await saveEnv() }
+                    }
+                }
+            )
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .padding(24)
     }
@@ -746,6 +751,15 @@ struct ProjectDetailView: View {
             HStack(spacing: 12) {
                 STTSearchField(text: $fileSearchQuery, placeholder: "Search files in folder…", width: 240)
                 Spacer()
+                let targetPath = currentFilesPath.isEmpty ? project.path : currentFilesPath
+                STTButton(title: "Open Terminal", symbol: "terminal", kind: .outline) {
+                    app.openTerminal(workingDirectory: targetPath)
+                }
+                .help("Open Terminal at \(targetPath)")
+                STTButton(title: "Terminal.app", symbol: "square.and.arrow.up.forward", kind: .ghost) {
+                    app.openNativeTerminal(workingDirectory: targetPath)
+                }
+                .help("Open macOS Terminal.app at \(targetPath)")
                 STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost) {
                     Task { await loadFiles() }
                 }
@@ -885,6 +899,18 @@ struct ProjectDetailView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                if file.isDirectory {
+                                    Button("Open Folder") { Task { await loadFiles(path: file.path) } }
+                                    Button("Open Terminal Here") { app.openTerminal(workingDirectory: file.path) }
+                                    Button("Open in Terminal.app") { app.openNativeTerminal(workingDirectory: file.path) }
+                                } else {
+                                    let folderPath = currentFilesPath.isEmpty ? project.path : currentFilesPath
+                                    Button("Open File") { Task { await openFile(file) } }
+                                    Button("Open Terminal in Folder") { app.openTerminal(workingDirectory: folderPath) }
+                                    Button("Open Folder in Terminal.app") { app.openNativeTerminal(workingDirectory: folderPath) }
+                                }
+                            }
                         }
                     }
                 }
@@ -1472,11 +1498,25 @@ private struct ProjectFileEditorSheet: View {
     var onRun: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
+    private var detectedLanguage: CodeLanguage {
+        CodeLanguage.detect(filename: file.name, path: file.path)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(file.path).font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
+                Text(detectedLanguage.displayName)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(STT.cyan.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                 Spacer()
+                Text("⌘/ Comment · ⌘S Save")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc600)
                 if file.name.hasSuffix(".sh"), let onRun {
                     STTButton(title: "Run Script", symbol: "play.fill", kind: .outline) {
                         onRun()
@@ -1490,10 +1530,15 @@ private struct ProjectFileEditorSheet: View {
             }
             .padding(12)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
-            TextEditor(text: $text)
-                .font(STT.mono)
-                .scrollContentBackground(.hidden)
-                .padding(8)
+            CodeEditorView(
+                text: $text,
+                language: detectedLanguage,
+                fontSize: 12,
+                showLineNumbers: true,
+                onSave: {
+                    if !busy { onSave() }
+                }
+            )
         }
         .frame(minWidth: 720, minHeight: 480)
         .background(STT.zinc900)

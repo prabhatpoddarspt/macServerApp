@@ -293,17 +293,19 @@ final class SSHSession: @unchecked Sendable {
             let safe = dir.replacingOccurrences(of: "'", with: "'\\''")
             if isSudo {
                 let pw = sudoPassword
+                let inner = "cd '\(safe)' 2>/dev/null || true; exec \"${SHELL:-/bin/bash}\" -i"
+                let innerSafe = inner.replacingOccurrences(of: "'", with: "'\\''")
                 if !pw.isEmpty {
                     let pwSafe = pw.replacingOccurrences(of: "'", with: "'\\''")
-                    let remote = "echo '\(pwSafe)' | sudo -S -v 2>/dev/null; cd '\(safe)' 2>/dev/null || true; exec sudo -E -s"
-                    args += ["/bin/bash", "-c", remote]
+                    let remote = "echo '\(pwSafe)' | sudo -S -v 2>/dev/null; exec sudo -E /bin/bash -c '\(innerSafe)'"
+                    args += [remote]
                 } else {
-                    let remote = "cd '\(safe)' 2>/dev/null || true; exec sudo -E -s"
-                    args += ["/bin/bash", "-c", remote]
+                    let remote = "exec sudo -E /bin/bash -c '\(innerSafe)'"
+                    args += [remote]
                 }
             } else {
-                let remote = "cd '\(safe)' 2>/dev/null || true; exec ${SHELL:-/bin/bash} -i"
-                args += ["/bin/bash", "-c", remote]
+                let remote = "cd '\(safe)' 2>/dev/null || true; exec \"${SHELL:-/bin/bash}\" -i"
+                args += [remote]
             }
         } else if isSudo {
             args += ["sudo", "-i"]

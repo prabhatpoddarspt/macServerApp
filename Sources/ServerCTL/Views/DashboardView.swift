@@ -17,6 +17,8 @@ struct DashboardView: View {
     @State private var restartingProjectId: String? = nil
     @State private var killingPid: Int? = nil
     @State private var showCleanSheet = false
+    @State private var showSwapSheet = false
+    @State private var showDiskExpandSheet = false
     @State private var cleaningTarget: String? = nil
 
     var body: some View {
@@ -73,6 +75,17 @@ struct DashboardView: View {
                                 showCleanSheet = true
                             } label: {
                                 Label("System Cleaner Panel…", systemImage: "slider.horizontal.3")
+                            }
+                            Divider()
+                            Button {
+                                showSwapSheet = true
+                            } label: {
+                                Label("Add / Manage Swap Memory…", systemImage: "plus.circle")
+                            }
+                            Button {
+                                showDiskExpandSheet = true
+                            } label: {
+                                Label("Auto-Expand Disk Storage…", systemImage: "arrow.up.left.and.arrow.down.right")
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -176,6 +189,22 @@ struct DashboardView: View {
             CleanSystemSheet(initialTarget: cleaningTarget) {
                 Task {
                     await refresh()
+                }
+            }
+            .environmentObject(app)
+        }
+        .sheet(isPresented: $showSwapSheet) {
+            SwapManagerSheet {
+                Task {
+                    await refreshHealth()
+                }
+            }
+            .environmentObject(app)
+        }
+        .sheet(isPresented: $showDiskExpandSheet) {
+            DiskExpandSheet {
+                Task {
+                    await refreshHealth()
                 }
             }
             .environmentObject(app)
@@ -925,6 +954,23 @@ struct DashboardView: View {
                                 .disabled(cleaningTarget != nil || actionBusy || health.swapUsedBytes == 0)
                                 .opacity(health.swapUsedBytes == 0 ? 0.5 : 1.0)
                                 .help(health.swapUsedBytes == 0 ? "Swap is already empty" : "Flush swap memory back to RAM")
+
+                                Button {
+                                    showSwapSheet = true
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "plus.circle").font(.system(size: 8))
+                                        Text("Manage Swap").font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    }
+                                    .foregroundStyle(STT.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(STT.cyan.opacity(0.12))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.3), lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Add more swap memory, configure swappiness, or remove swap")
                             }
 
                             HStack {
@@ -948,6 +994,22 @@ struct DashboardView: View {
                                 Text("No swap configured")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(STT.zinc600)
+                                Button {
+                                    showSwapSheet = true
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "plus.circle.fill").font(.system(size: 8))
+                                        Text("Add Swap").font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    }
+                                    .foregroundStyle(STT.cyan)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(STT.cyan.opacity(0.14))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.35), lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Create and activate Linux swap memory automatically")
                             }
                             .padding(.vertical, 2)
                         }
@@ -984,6 +1046,23 @@ struct DashboardView: View {
                         .buttonStyle(.plain)
                         .disabled(cleaningTarget != nil || actionBusy)
                         .help("Purge /tmp, /var/tmp, journals, and package manager cache")
+
+                        Button {
+                            showDiskExpandSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 8))
+                                Text("Expand Disk").font(.system(size: 9, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundStyle(STT.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(STT.cyan.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.3), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Automatically rescan disks, grow partitions / LVM & expand filesystem after storage upgrade")
                     }
                     .padding(.top, 2)
 

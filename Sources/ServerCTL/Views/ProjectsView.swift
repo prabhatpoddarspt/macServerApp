@@ -24,6 +24,9 @@ struct ProjectsView: View {
     @State private var searchQuery = ""
     @State private var filterKind: ProjectFilter = .all
     @State private var viewMode: ViewMode = .list
+    @State private var sortOrder: ProjectSortOrder = .name
+    @AppStorage("projects.foldersCollapsed") private var foldersCollapsed = false
+    @State private var projectsCollapsed = false
 
     enum ProjectFilter: String, CaseIterable, Identifiable {
         case all = "All"
@@ -35,6 +38,14 @@ struct ProjectsView: View {
 
     enum ViewMode: String, CaseIterable, Identifiable {
         case grid, list
+        var id: String { rawValue }
+    }
+
+    enum ProjectSortOrder: String, CaseIterable, Identifiable {
+        case name = "Name"
+        case status = "Running"
+        case memory = "RAM"
+        case storage = "Storage"
         var id: String { rawValue }
     }
 
@@ -55,22 +66,69 @@ struct ProjectsView: View {
         path.split(separator: "/").map(String.init)
     }
 
-    private var filteredEntries: [ProjectEntry] {
-        entries.filter { entry in
-            let matchesSearch = searchQuery.isEmpty
-                || entry.name.lowercased().contains(searchQuery.lowercased())
-                || entry.stack.lowercased().contains(searchQuery.lowercased())
-                || (entry.branch ?? "").lowercased().contains(searchQuery.lowercased())
-                || (entry.shortRemote ?? "").lowercased().contains(searchQuery.lowercased())
+    private func isRunningProject(_ entry: ProjectEntry) -> Bool {
+        entry.kind == "project" && (entry.status == "running" || entry.status == "online")
+    }
 
-            let matchesKind: Bool
-            switch filterKind {
-            case .all: matchesKind = true
-            case .projects: matchesKind = entry.kind == "project"
-            case .folders: matchesKind = entry.kind == "folder"
-            case .running: matchesKind = entry.status == "running"
+    private var searchMatchedEntries: [ProjectEntry] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return entries }
+        return entries.filter { entry in
+            entry.name.lowercased().contains(q)
+                || entry.stack.lowercased().contains(q)
+                || (entry.branch ?? "").lowercased().contains(q)
+                || (entry.shortRemote ?? "").lowercased().contains(q)
+        }
+    }
+
+    private var filteredProjects: [ProjectEntry] {
+        let base = searchMatchedEntries.filter { entry in
+            guard entry.kind == "project" else { return false }
+            if filterKind == .running {
+                return isRunningProject(entry)
             }
-            return matchesSearch && matchesKind
+            return filterKind != .folders
+        }
+        return base.sorted { lhs, rhs in
+            switch sortOrder {
+            case .name:
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            case .status:
+                let lr = isRunningProject(lhs) ? 0 : 1
+                let rr = isRunningProject(rhs) ? 0 : 1
+                if lr != rr { return lr < rr }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            case .memory:
+                let lm = lhs.memory ?? -1
+                let rm = rhs.memory ?? -1
+                if lm != rm { return lm > rm }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            case .storage:
+                let ls = lhs.storageBytes ?? -1
+                let rs = rhs.storageBytes ?? -1
+                if ls != rs { return ls > rs }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }
+    }
+
+    private var filteredFolders: [ProjectEntry] {
+        guard filterKind == .all || filterKind == .folders else { return [] }
+        return searchMatchedEntries
+            .filter { $0.kind == "folder" }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private var filteredEntries: [ProjectEntry] {
+        filteredProjects + filteredFolders
+    }
+
+    private func filterCount(for filter: ProjectFilter) -> Int {
+        switch filter {
+        case .all: return searchMatchedEntries.count
+        case .projects: return searchMatchedEntries.filter { $0.kind == "project" }.count
+        case .folders: return searchMatchedEntries.filter { $0.kind == "folder" }.count
+        case .running: return searchMatchedEntries.filter { isRunningProject($0) }.count
         }
     }
 
@@ -78,8 +136,12 @@ struct ProjectsView: View {
         entries.filter { $0.kind == "project" }.count
     }
 
+    private var totalFolders: Int {
+        entries.filter { $0.kind == "folder" }.count
+    }
+
     private var runningCount: Int {
-        entries.filter { $0.status == "running" }.count
+        entries.filter { isRunningProject($0) }.count
     }
 
     private var gitRepoCount: Int {
@@ -321,10 +383,8 @@ struct ProjectsView: View {
 
                     if filteredEntries.isEmpty && !loading {
                         emptyState
-                    } else if viewMode == .grid {
-                        gridView
                     } else {
-                        listView
+                        contentSections
                     }
                 }
                 .padding(24)
@@ -338,7 +398,7 @@ struct ProjectsView: View {
                 title: "Total Projects",
                 value: loading && entries.isEmpty ? "—" : "\(totalProjects)",
                 symbol: "shippingbox",
-                subtitle: loading && entries.isEmpty ? "Loading…" : "\(entries.count) items",
+                subtitle: loading && entries.isEmpty ? "Loading…" : (totalFolders > 0 ? "\(totalFolders) \(totalFolders == 1 ? "folder" : "folders")" : "\(entries.count) items"),
                 accentColor: STT.cyan
             )
             STTStatCard(
@@ -393,6 +453,26 @@ struct ProjectsView: View {
                 .foregroundStyle(i == crumbs.count - 1 ? STT.cyan : STT.zinc400)
             }
             Spacer()
+            if !path.isEmpty {
+                Button {
+                    path = parent ?? ""
+                    Task { await load() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.turn.left.up")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("Up")
+                            .font(STT.monoXs)
+                    }
+                    .foregroundStyle(STT.zinc400)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(STT.zinc800.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Go up one folder")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -407,16 +487,28 @@ struct ProjectsView: View {
 
             HStack(spacing: 2) {
                 ForEach(ProjectFilter.allCases) { item in
+                    let count = filterCount(for: item)
                     Button {
                         filterKind = item
                     } label: {
-                        Text(item.rawValue)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(filterKind == item ? STT.cyan : STT.zinc500)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(filterKind == item ? STT.zinc800 : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        HStack(spacing: 5) {
+                            Text(item.rawValue)
+                                .font(.system(size: 11, weight: .medium))
+                            if !entries.isEmpty {
+                                Text("\(count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(filterKind == item ? STT.cyan.opacity(0.9) : STT.zinc500)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(filterKind == item ? STT.cyan.opacity(0.14) : STT.zinc800.opacity(0.8))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        .foregroundStyle(filterKind == item ? STT.cyan : STT.zinc400)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(filterKind == item ? STT.zinc800 : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
                 }
@@ -427,6 +519,40 @@ struct ProjectsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
             Spacer()
+
+            if filterKind != .folders {
+                Menu {
+                    ForEach(ProjectSortOrder.allCases) { order in
+                        Button {
+                            sortOrder = order
+                        } label: {
+                            HStack {
+                                Text(order.rawValue)
+                                if sortOrder == order {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(STT.zinc400)
+                        Text(sortOrder.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(STT.zinc300)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(STT.zinc900)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Sort projects")
+            }
 
             HStack(spacing: 2) {
                 Button {
@@ -486,13 +612,21 @@ struct ProjectsView: View {
 
     private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "folder.badge.plus")
+            Image(systemName: filterKind == .folders ? "folder" : "folder.badge.plus")
                 .font(.system(size: 32))
                 .foregroundStyle(STT.zinc600)
-            Text(searchQuery.isEmpty ? "No projects or folders in this path" : "No projects match “\(searchQuery)”")
+            Text(emptyStateMessage)
                 .font(STT.mono)
                 .foregroundStyle(STT.zinc400)
-            if searchQuery.isEmpty {
+            if !searchQuery.isEmpty {
+                STTButton(title: "Clear search", symbol: "xmark", kind: .outline) {
+                    searchQuery = ""
+                }
+            } else if filterKind == .running {
+                STTButton(title: "Show all items", symbol: "line.3.horizontal.decrease.circle", kind: .outline) {
+                    filterKind = .all
+                }
+            } else if filterKind != .folders {
                 STTButton(title: "Add a new project", symbol: "plus", kind: .primary) {
                     showAdd = true
                 }
@@ -505,51 +639,207 @@ struct ProjectsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
-    private var gridView: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16)], spacing: 16) {
-            ForEach(filteredEntries) { entry in
-                if entry.kind == "folder" {
-                    FolderCardView(
-                        entry: entry,
-                        onOpen: {
-                            path = entry.relativePath
-                            Task { await load() }
+    private var emptyStateMessage: String {
+        if !searchQuery.isEmpty {
+            return "No matches for “\(searchQuery)”"
+        }
+        switch filterKind {
+        case .all: return "No projects or folders in this path"
+        case .projects: return "No projects detected in this path"
+        case .folders: return "No subfolders in this path"
+        case .running: return "No running projects in this path"
+        }
+    }
+
+    @ViewBuilder
+    private var contentSections: some View {
+        switch filterKind {
+        case .all:
+            let hasBoth = !filteredProjects.isEmpty && !filteredFolders.isEmpty
+            VStack(alignment: .leading, spacing: 20) {
+                if !filteredProjects.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hasBoth {
+                            sectionHeader(
+                                title: "Projects",
+                                count: filteredProjects.count,
+                                icon: "shippingbox.fill",
+                                tint: STT.cyan,
+                                running: filteredProjects.filter { isRunningProject($0) }.count,
+                                collapsed: $projectsCollapsed
+                            )
                         }
-                    )
-                } else {
-                    ProjectCardView(
-                        entry: entry,
-                        busy: (busy?.hasPrefix(entry.id) == true ? busy : nil) ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-\(terminalJobs.isQueued(project: entry.name) ? "queued" : "deploy")" : nil),
-                        onSelect: {
-                            openInTerminal = false
-                            selected = entry
-                        },
-                        onTerminal: {
-                            openInTerminal = true
-                            selected = entry
-                        },
-                        onPull: { startJob(.pull, entry) },
-                        onDeploy: { startJob(.deploy, entry) },
-                        onDelete: { pendingDelete = entry },
-                        onLogs: { openProjectLogs(entry) }
-                    )
+                        if !projectsCollapsed || !hasBoth {
+                            if viewMode == .grid {
+                                projectsGrid(filteredProjects)
+                            } else {
+                                projectsTable(filteredProjects)
+                            }
+                        }
+                    }
                 }
+
+                if !filteredFolders.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hasBoth {
+                            sectionHeader(
+                                title: "Folders",
+                                count: filteredFolders.count,
+                                icon: "folder.fill",
+                                tint: STT.amber,
+                                collapsed: $foldersCollapsed
+                            )
+                        }
+                        if !foldersCollapsed || !hasBoth {
+                            compactFoldersGrid(filteredFolders)
+                        }
+                    }
+                }
+            }
+        case .projects, .running:
+            if viewMode == .grid {
+                projectsGrid(filteredProjects)
+            } else {
+                projectsTable(filteredProjects)
+            }
+        case .folders:
+            if viewMode == .grid {
+                foldersCardGrid(filteredFolders)
+            } else {
+                foldersTable(filteredFolders)
             }
         }
     }
 
-    private var listView: some View {
+    private func sectionHeader(
+        title: String,
+        count: Int,
+        icon: String,
+        tint: Color,
+        running: Int = 0,
+        collapsed: Binding<Bool>
+    ) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                collapsed.wrappedValue.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: collapsed.wrappedValue ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(STT.zinc500)
+                    .frame(width: 12)
+
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+
+                Text(title.uppercased())
+                    .font(STT.monoXs)
+                    .fontWeight(.semibold)
+                    .tracking(0.8)
+                    .foregroundStyle(STT.zinc300)
+
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(0.12))
+                    .overlay(Capsule().stroke(tint.opacity(0.3), lineWidth: 1))
+                    .clipShape(Capsule())
+
+                if running > 0 {
+                    HStack(spacing: 4) {
+                        Circle().fill(STT.emerald).frame(width: 5, height: 5)
+                        Text("\(running) running")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(STT.emerald.opacity(0.1))
+                    .clipShape(Capsule())
+                }
+
+                Rectangle()
+                    .fill(STT.border)
+                    .frame(height: 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func projectsGrid(_ items: [ProjectEntry]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16)], spacing: 16) {
+            ForEach(items) { entry in
+                ProjectCardView(
+                    entry: entry,
+                    busy: projectBusyState(for: entry),
+                    onSelect: {
+                        openInTerminal = false
+                        selected = entry
+                    },
+                    onTerminal: {
+                        openInTerminal = true
+                        selected = entry
+                    },
+                    onPull: { startJob(.pull, entry) },
+                    onDeploy: { startJob(.deploy, entry) },
+                    onDelete: { pendingDelete = entry },
+                    onLogs: { openProjectLogs(entry) }
+                )
+            }
+        }
+    }
+
+    private func foldersCardGrid(_ items: [ProjectEntry]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 14)], spacing: 14) {
+            ForEach(items) { entry in
+                FolderCardView(
+                    entry: entry,
+                    onOpen: {
+                        path = entry.relativePath
+                        Task { await load() }
+                    }
+                )
+            }
+        }
+    }
+
+    private func compactFoldersGrid(_ items: [ProjectEntry]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
+            ForEach(items) { entry in
+                FolderCompactTileView(
+                    entry: entry,
+                    onOpen: {
+                        path = entry.relativePath
+                        Task { await load() }
+                    }
+                )
+            }
+        }
+    }
+
+    private func projectsTable(_ items: [ProjectEntry]) -> some View {
         VStack(spacing: 0) {
             // Table Header
             HStack(spacing: 0) {
-                Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 220, alignment: .leading)
-                Text("STACK / TYPE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 110, alignment: .leading)
-                Text("BRANCH & REMOTE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 130, alignment: .leading)
-                Text("STATUS & RESTART").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(minWidth: 140, alignment: .leading)
-                Text("RAM").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 90, alignment: .leading)
-                Text("STORAGE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 95, alignment: .leading)
-                Spacer()
-                Text("ACTIONS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .trailing)
+                Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(minWidth: 184, maxWidth: .infinity, alignment: .leading)
+                Text("STACK").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 96, alignment: .leading)
+                Text("BRANCH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 100, alignment: .leading)
+                Text("STATUS & RESTART").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 174, alignment: .leading)
+                Text("RAM").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 72, alignment: .leading)
+                Text("STORAGE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 78, alignment: .leading)
+                Text("ACTIONS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 268, alignment: .trailing)
             }
             .padding(.horizontal, 16)
             .frame(height: 38)
@@ -557,38 +847,67 @@ struct ProjectsView: View {
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
             // Table Rows
-            ForEach(filteredEntries) { entry in
-                if entry.kind == "folder" {
-                    FolderListRowView(
-                        entry: entry,
-                        onOpen: {
-                            path = entry.relativePath
-                            Task { await load() }
-                        }
-                    )
-                } else {
-                    ProjectListRowView(
-                        entry: entry,
-                        busy: (busy?.hasPrefix(entry.id) == true ? busy : nil) ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-\(terminalJobs.isQueued(project: entry.name) ? "queued" : "deploy")" : nil),
-                        onSelect: {
-                            openInTerminal = false
-                            selected = entry
-                        },
-                        onTerminal: {
-                            openInTerminal = true
-                            selected = entry
-                        },
-                        onPull: { startJob(.pull, entry) },
-                        onDeploy: { startJob(.deploy, entry) },
-                        onDelete: { pendingDelete = entry },
-                        onLogs: { openProjectLogs(entry) }
-                    )
-                }
+            ForEach(items) { entry in
+                ProjectListRowView(
+                    entry: entry,
+                    busy: projectBusyState(for: entry),
+                    onSelect: {
+                        openInTerminal = false
+                        selected = entry
+                    },
+                    onTerminal: {
+                        openInTerminal = true
+                        selected = entry
+                    },
+                    onPull: { startJob(.pull, entry) },
+                    onDeploy: { startJob(.deploy, entry) },
+                    onDelete: { pendingDelete = entry },
+                    onLogs: { openProjectLogs(entry) }
+                )
             }
         }
         .background(STT.card)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(STT.border, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func foldersTable(_ items: [ProjectEntry]) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("FOLDER").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+                Text("PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 180, alignment: .leading)
+                Text("SUB-ITEMS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 110, alignment: .leading)
+                Text("STORAGE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 100, alignment: .leading)
+                Text("ACTION").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500)
+                    .frame(width: 120, alignment: .trailing)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 38)
+            .background(STT.zinc950)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+            ForEach(items) { entry in
+                FolderListRowView(
+                    entry: entry,
+                    onOpen: {
+                        path = entry.relativePath
+                        Task { await load() }
+                    }
+                )
+            }
+        }
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func projectBusyState(for entry: ProjectEntry) -> String? {
+        (busy?.hasPrefix(entry.id) == true ? busy : nil)
+            ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-\(terminalJobs.isQueued(project: entry.name) ? "queued" : "deploy")" : nil)
     }
 
     private func triggerLoad() {
@@ -1271,7 +1590,7 @@ struct FolderCardView: View {
                         .foregroundStyle(STT.zinc100)
                         .lineLimit(1)
 
-                    Text("\(entry.childCount) \(entry.childCount == 1 ? "item" : "sub-items")")
+                    Text(entry.folderSubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(STT.zinc500)
                 }
@@ -1405,13 +1724,15 @@ struct ProjectListRowView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 220, alignment: .leading)
+            .padding(.trailing, 12)
+            .frame(minWidth: 184, maxWidth: .infinity, alignment: .leading)
+            .help("\(entry.name) — \(entry.shortRemote ?? entry.path)")
 
             // Stack Badge Column
             HStack {
                 StackBadge(stack: entry.stack)
             }
-            .frame(width: 110, alignment: .leading)
+            .frame(width: 96, alignment: .leading)
 
             // Branch / Remote Column
             HStack(spacing: 4) {
@@ -1422,39 +1743,44 @@ struct ProjectListRowView: View {
                     Text(branch)
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc300)
+                        .lineLimit(1)
                 } else {
                     Text("—")
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc600)
                 }
             }
-            .frame(width: 130, alignment: .leading)
+            .padding(.trailing, 8)
+            .frame(width: 100, alignment: .leading)
 
             // Runtime Status & Last Restart Column
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     StatusDot(status: entry.status)
                     Text(entry.status.uppercased())
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .tracking(0.5)
+                        .tracking(0.4)
                         .foregroundStyle(statusColor)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 7)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .background(statusColor.opacity(0.12))
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(statusColor.opacity(0.3), lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 4))
 
                 if let restartText = entry.lastRestartText {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(STT.emerald.opacity(0.9))
                         Text(restartText)
                             .font(STT.monoXs)
                             .foregroundStyle(STT.zinc300)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 5)
                     .padding(.vertical, 3)
                     .background(STT.zinc900)
                     .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
@@ -1462,7 +1788,8 @@ struct ProjectListRowView: View {
                     .help(entry.lastRestartTooltip ?? "")
                 }
             }
-            .frame(minWidth: 140, alignment: .leading)
+            .padding(.trailing, 8)
+            .frame(width: 174, alignment: .leading)
 
             // RAM Usage Column
             HStack(spacing: 4) {
@@ -1473,13 +1800,14 @@ struct ProjectListRowView: View {
                     Text("\(mem) MB")
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc200)
+                        .lineLimit(1)
                 } else {
                     Text("—")
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc600)
                 }
             }
-            .frame(width: 90, alignment: .leading)
+            .frame(width: 72, alignment: .leading)
 
             // Storage / Disk Column
             HStack(spacing: 4) {
@@ -1490,24 +1818,24 @@ struct ProjectListRowView: View {
                     Text(Formatters.bytes(bytes))
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc200)
+                        .lineLimit(1)
                 } else {
                     Text("—")
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc600)
                 }
             }
-            .frame(width: 95, alignment: .leading)
-
-            Spacer()
+            .frame(width: 78, alignment: .leading)
 
             // Actions Group
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Button(action: onSelect) {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.system(size: 10, weight: .medium))
                         Text("Open")
                             .font(.system(size: 11, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 26)
@@ -1567,19 +1895,22 @@ struct ProjectListRowView: View {
                             ProgressView().controlSize(.small)
                             Text("Deploying…")
                                 .font(.system(size: 11, weight: .bold))
+                                .fixedSize(horizontal: true, vertical: false)
                         } else if busy == "\(entry.id)-queued" {
                             Image(systemName: "clock.arrow.circlepath")
                                 .font(.system(size: 10, weight: .bold))
                             Text("Queued")
                                 .font(.system(size: 11, weight: .bold))
+                                .fixedSize(horizontal: true, vertical: false)
                         } else {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 10, weight: .semibold))
                             Text("Deploy")
                                 .font(.system(size: 11, weight: .bold))
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .frame(height: 26)
                     .foregroundStyle(busy == "\(entry.id)-queued" ? STT.amber : STT.cyan)
                     .background((busy == "\(entry.id)-queued" ? STT.amber : STT.cyan).opacity(0.12))
@@ -1599,7 +1930,7 @@ struct ProjectListRowView: View {
                 .disabled(busy != nil)
                 .help("Delete project")
             }
-            .frame(width: 240, alignment: .trailing)
+            .frame(width: 268, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .frame(height: 52)
@@ -1663,6 +1994,81 @@ struct ProjectListRowView: View {
     }
 }
 
+private extension ProjectEntry {
+    var folderSubtitle: String {
+        if childCount > 0 {
+            return "\(childCount) \(childCount == 1 ? "sub-folder" : "sub-folders")"
+        }
+        return "Directory"
+    }
+}
+
+struct FolderCompactTileView: View {
+    let entry: ProjectEntry
+    let onOpen: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(STT.amber.opacity(isHovered ? 0.22 : 0.14))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(STT.amber)
+            }
+            .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text(entry.folderSubtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(STT.zinc500)
+                        .lineLimit(1)
+                    if let bytes = entry.storageBytes, bytes > 0 {
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(STT.zinc600)
+                        Text(Formatters.bytes(bytes))
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(isHovered ? STT.amber : STT.zinc600)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(isHovered ? STT.zinc800.opacity(0.55) : STT.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isHovered ? STT.amber.opacity(0.45) : STT.border, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen() }
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = h
+            }
+        }
+        .help("Browse \(entry.path)")
+    }
+}
+
 struct FolderListRowView: View {
     let entry: ProjectEntry
     let onOpen: () -> Void
@@ -1688,44 +2094,27 @@ struct FolderListRowView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(STT.zinc100)
                         .lineLimit(1)
-                    Text("\(entry.childCount) sub-items")
-                        .font(.system(size: 10))
+                    Text(entry.path)
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(STT.zinc500)
                         .lineLimit(1)
                 }
             }
-            .frame(width: 220, alignment: .leading)
+            .padding(.trailing, 12)
+            .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
 
-            // Type Column
-            HStack {
-                Badge(text: "FOLDER", kind: .outline)
-            }
-            .frame(width: 110, alignment: .leading)
-
-            // Path Context Column
-            HStack(spacing: 4) {
-                Text(entry.relativePath.isEmpty ? "Root" : entry.relativePath)
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc400)
-                    .lineLimit(1)
-            }
-            .frame(width: 130, alignment: .leading)
+            // Relative Path Column
+            Text(entry.relativePath.isEmpty ? "Root" : entry.relativePath)
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc400)
+                .lineLimit(1)
+                .frame(width: 180, alignment: .leading)
 
             // Sub-items count Column
-            HStack {
-                Text("\(entry.childCount) items")
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc500)
-            }
-            .frame(minWidth: 140, alignment: .leading)
-
-            // RAM Column
-            HStack {
-                Text("—")
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc600)
-            }
-            .frame(width: 90, alignment: .leading)
+            Text(entry.folderSubtitle)
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc400)
+                .frame(width: 110, alignment: .leading)
 
             // Storage Column
             HStack(spacing: 4) {
@@ -1742,9 +2131,7 @@ struct FolderListRowView: View {
                         .foregroundStyle(STT.zinc600)
                 }
             }
-            .frame(width: 95, alignment: .leading)
-
-            Spacer()
+            .frame(width: 100, alignment: .leading)
 
             // Actions Group
             HStack {
@@ -1766,17 +2153,17 @@ struct FolderListRowView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .frame(width: 240, alignment: .trailing)
+            .frame(width: 120, alignment: .trailing)
         }
         .padding(.horizontal, 16)
-        .frame(height: 52)
+        .frame(height: 50)
         .background(isHovered ? STT.zinc800.opacity(0.4) : STT.card)
         .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
         .overlay(alignment: .leading) {
             if isHovered {
                 Rectangle()
                     .fill(STT.amber)
-                    .frame(width: 3, height: 52)
+                    .frame(width: 3, height: 50)
             }
         }
         .contentShape(Rectangle())

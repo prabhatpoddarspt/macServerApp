@@ -162,6 +162,8 @@ struct SettingsView: View {
                                 case .users:
                                     userManagementSection
                                 case .storage:
+                                    StorageExpansionCard()
+                                    SwapMemoryCard()
                                     servicesSpaceCard
                                 case .packages:
                                     aptUpdatesCard
@@ -203,6 +205,12 @@ struct SettingsView: View {
             Task { await app.fetchSecurityData() }
         case .storage:
             if servicesSpace.isEmpty { loadServicesSpace() }
+            if app.swapOverview == nil {
+                Task { await app.refreshSwapOverview() }
+            }
+            if app.storageOverview == nil {
+                Task { await app.refreshStorageOverview(rescan: false) }
+            }
         case .packages:
             if aptInfo == nil { loadAptStatus() }
         case .users:

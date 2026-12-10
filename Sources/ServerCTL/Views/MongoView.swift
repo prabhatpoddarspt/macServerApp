@@ -2664,11 +2664,14 @@ struct MongoView: View {
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc400)
 
-                TextEditor(text: $insertDocJSON)
-                    .font(STT.monoSm)
-                    .padding(8)
-                    .background(STT.zinc900)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                CodeEditorView(
+                    text: $insertDocJSON,
+                    language: .json,
+                    fontSize: 11.5,
+                    showLineNumbers: true
+                )
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
 
                 Spacer()
 
@@ -2704,11 +2707,14 @@ struct MongoView: View {
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc400)
 
-                TextEditor(text: $editDocJSON)
-                    .font(STT.monoSm)
-                    .padding(8)
-                    .background(STT.zinc900)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                CodeEditorView(
+                    text: $editDocJSON,
+                    language: .json,
+                    fontSize: 11.5,
+                    showLineNumbers: true
+                )
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
 
                 Spacer()
 

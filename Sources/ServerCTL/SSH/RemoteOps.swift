@@ -8034,6 +8034,775 @@ PY
         """
         return try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 30)
     }
+
+    // MARK: - Swap Memory Management
+
+    func fetchSwapOverview() async throws -> SwapOverview {
+        let script = #"""
+        set +e
+        st=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        sf=$(awk '/SwapFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        st_b=$(( ${st:-0} * 1024 ))
+        sf_b=$(( ${sf:-0} * 1024 ))
+        su_b=$(( st_b > sf_b ? st_b - sf_b : 0 ))
+        swappiness=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)
+        root_avail_kb=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+        root_avail_b=$(( ${root_avail_kb:-0} * 1024 ))
+
+        printf 'TOTAL=%s\nUSED=%s\nFREE=%s\nSWAPPINESS=%s\nROOT_AVAIL=%s\n' \
+          "$st_b" "$su_b" "$sf_b" "$swappiness" "$root_avail_b"
+
+        if command -v swapon >/dev/null 2>&1 && swapon --show=NAME,TYPE,SIZE,USED,PRIO --bytes --noheadings >/tmp/.sctl_swaps 2>/dev/null; then
+          while read -r name type size used prio; do
+            [ -z "$name" ] && continue
+            in_fstab=$(awk -v p="$name" '$1 == p && $3 == "swap" {found=1} END {print found+0}' /etc/fstab 2>/dev/null)
+            printf 'ENTRY=%s|%s|%s|%s|%s|%s\n' "$name" "$type" "${size:-0}" "${used:-0}" "${prio:--2}" "${in_fstab:-0}"
+          done < /tmp/.sctl_swaps
+          rm -f /tmp/.sctl_swaps 2>/dev/null || true
+        elif [ -r /proc/swaps ]; then
+          awk 'NR>1 {print $1, $2, $3*1024, $4*1024, $5}' /proc/swaps | while read -r name type size used prio; do
+            [ -z "$name" ] && continue
+            in_fstab=$(awk -v p="$name" '$1 == p && $3 == "swap" {found=1} END {print found+0}' /etc/fstab 2>/dev/null)
+            printf 'ENTRY=%s|%s|%s|%s|%s|%s\n' "$name" "$type" "${size:-0}" "${used:-0}" "${prio:--2}" "${in_fstab:-0}"
+          done
+        fi
+        """#
+        let output = try await exec(script, timeout: 20)
+        var overview = SwapOverview()
+        for rawLine in output.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("TOTAL=") {
+                overview.totalBytes = Int64(line.dropFirst(6)) ?? 0
+            } else if line.hasPrefix("USED=") {
+                overview.usedBytes = Int64(line.dropFirst(5)) ?? 0
+            } else if line.hasPrefix("FREE=") {
+                overview.freeBytes = Int64(line.dropFirst(5)) ?? 0
+            } else if line.hasPrefix("SWAPPINESS=") {
+                overview.swappiness = Int(line.dropFirst(11)) ?? 60
+            } else if line.hasPrefix("ROOT_AVAIL=") {
+                overview.rootAvailableBytes = Int64(line.dropFirst(11)) ?? 0
+            } else if line.hasPrefix("ENTRY=") {
+                let parts = line.dropFirst(6).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 6 {
+                    overview.entries.append(SwapDeviceEntry(
+                        name: parts[0],
+                        type: parts[1],
+                        sizeBytes: Int64(parts[2]) ?? 0,
+                        usedBytes: Int64(parts[3]) ?? 0,
+                        priority: Int(parts[4]) ?? -2,
+                        isPersistedInFstab: parts[5] == "1"
+                    ))
+                }
+            }
+        }
+        return overview
+    }
+
+    func addSwapMemory(
+        sizeMB: Int,
+        path: String = "/swapfile",
+        persistFstab: Bool = true,
+        swappiness: Int? = nil,
+        replaceExisting: Bool = false
+    ) async throws -> SwapOperationResult {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedPath.hasPrefix("/"),
+              trimmedPath.count > 1,
+              !trimmedPath.contains(".."),
+              trimmedPath.range(of: #"^/[A-Za-z0-9._/-]+$"#, options: .regularExpression) != nil else {
+            throw RemoteError.failed("Invalid swap file path '\(path)'. Use an absolute path like /swapfile.")
+        }
+        guard sizeMB >= 128 && sizeMB <= 262_144 else {
+            throw RemoteError.failed("Swap size must be between 128 MB and 256 GB.")
+        }
+
+        let pathB64 = Data(trimmedPath.utf8).base64EncodedString()
+        let swappinessVal = swappiness.map { min(100, max(0, $0)) }
+
+        let script = """
+        set +e
+        SWAP_PATH=$(echo '\(pathB64)' | base64 -d)
+        SIZE_MB=\(sizeMB)
+        PERSIST=\(persistFstab ? 1 : 0)
+        REPLACE=\(replaceExisting ? 1 : 0)
+        SWAPPINESS=\(swappinessVal.map(String.init) ?? "")
+
+        run_priv() {
+          if [ "$(id -u 2>/dev/null || echo 1000)" -eq 0 ]; then
+            "$@"
+          else
+            sudo -n "$@"
+          fi
+        }
+
+        if [ "$(id -u 2>/dev/null || echo 1000)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+          echo "STATUS=NO_PRIVS"
+          exit 0
+        fi
+
+        if [ -d "$SWAP_PATH" ]; then
+          echo "STATUS=IS_DIR"
+          exit 0
+        fi
+
+        PARENT_DIR=$(dirname "$SWAP_PATH")
+        if [ ! -d "$PARENT_DIR" ]; then
+          run_priv mkdir -p "$PARENT_DIR" 2>/dev/null || true
+        fi
+
+        # Check if path already exists
+        if [ -e "$SWAP_PATH" ]; then
+          if [ "$REPLACE" -eq 0 ]; then
+            echo "STATUS=EXISTS"
+            exit 0
+          fi
+          if grep -qE "^${SWAP_PATH}[[:space:]]" /proc/swaps 2>/dev/null; then
+            echo "LOG=Disabling existing swap at $SWAP_PATH..."
+            off_err=$(run_priv swapoff "$SWAP_PATH" 2>&1)
+            if [ $? -ne 0 ]; then
+              echo "STATUS=SWAPOFF_FAILED"
+              echo "ERR=$off_err"
+              exit 0
+            fi
+          fi
+          run_priv rm -f "$SWAP_PATH"
+        fi
+
+        # Verify disk headroom (requested + 256MB safety margin)
+        avail_kb=$(df -Pk "$PARENT_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+        needed_kb=$(( SIZE_MB * 1024 + 262144 ))
+        if [ "${avail_kb:-0}" -lt "$needed_kb" ]; then
+          echo "STATUS=NO_SPACE"
+          echo "AVAIL_KB=${avail_kb:-0}"
+          echo "NEEDED_KB=$needed_kb"
+          exit 0
+        fi
+
+        fstype=$(df -PT "$PARENT_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || echo "")
+        echo "LOG=Allocating ${SIZE_MB} MB swap file at $SWAP_PATH (fs: ${fstype:-unknown})..."
+
+        created=0
+        if [ "$fstype" = "btrfs" ]; then
+          if command -v btrfs >/dev/null 2>&1 && btrfs filesystem mkswapfile --help >/dev/null 2>&1; then
+            out=$(run_priv btrfs filesystem mkswapfile --size "${SIZE_MB}m" "$SWAP_PATH" 2>&1)
+            if [ $? -eq 0 ]; then
+              created=1
+              echo "LOG=Created Btrfs swapfile using btrfs filesystem mkswapfile"
+            fi
+          fi
+          if [ "$created" -eq 0 ]; then
+            run_priv truncate -s 0 "$SWAP_PATH"
+            run_priv chattr +C "$SWAP_PATH" 2>/dev/null || true
+            dd_out=$(run_priv dd if=/dev/zero of="$SWAP_PATH" bs=1M count="$SIZE_MB" 2>&1)
+            if [ $? -eq 0 ]; then
+              created=1
+              echo "LOG=Allocated zero-filled NOCOW file via dd"
+            else
+              echo "ERR=$dd_out"
+            fi
+          fi
+        else
+          if command -v fallocate >/dev/null 2>&1; then
+            fall_out=$(run_priv fallocate -l "${SIZE_MB}M" "$SWAP_PATH" 2>&1)
+            if [ $? -eq 0 ]; then
+              created=1
+              echo "LOG=Allocated ${SIZE_MB} MB via fallocate"
+            else
+              echo "LOG=fallocate failed (${fall_out}), falling back to dd..."
+            fi
+          fi
+          if [ "$created" -eq 0 ]; then
+            dd_out=$(run_priv dd if=/dev/zero of="$SWAP_PATH" bs=1M count="$SIZE_MB" 2>&1)
+            if [ $? -eq 0 ]; then
+              created=1
+              echo "LOG=Allocated ${SIZE_MB} MB via dd"
+            else
+              echo "ERR=$dd_out"
+            fi
+          fi
+        fi
+
+        if [ "$created" -eq 0 ]; then
+          run_priv rm -f "$SWAP_PATH" 2>/dev/null || true
+          echo "STATUS=ALLOC_FAILED"
+          exit 0
+        fi
+
+        run_priv chmod 600 "$SWAP_PATH"
+        mk_out=$(run_priv mkswap "$SWAP_PATH" 2>&1)
+        if [ $? -ne 0 ]; then
+          run_priv rm -f "$SWAP_PATH" 2>/dev/null || true
+          echo "STATUS=MKSWAP_FAILED"
+          echo "ERR=$mk_out"
+          exit 0
+        fi
+        echo "LOG=Formatted swap signature (mkswap)"
+
+        on_out=$(run_priv swapon "$SWAP_PATH" 2>&1)
+        if [ $? -ne 0 ]; then
+          echo "LOG=swapon failed (${on_out}); retrying with dd-allocated file..."
+          run_priv rm -f "$SWAP_PATH" 2>/dev/null || true
+          dd_out=$(run_priv dd if=/dev/zero of="$SWAP_PATH" bs=1M count="$SIZE_MB" 2>&1)
+          if [ $? -ne 0 ]; then
+            run_priv rm -f "$SWAP_PATH" 2>/dev/null || true
+            echo "STATUS=SWAPON_FAILED"
+            echo "ERR=$on_out | $dd_out"
+            exit 0
+          fi
+          run_priv chmod 600 "$SWAP_PATH"
+          run_priv mkswap "$SWAP_PATH" >/dev/null 2>&1
+          on_out2=$(run_priv swapon "$SWAP_PATH" 2>&1)
+          if [ $? -ne 0 ]; then
+            run_priv rm -f "$SWAP_PATH" 2>/dev/null || true
+            echo "STATUS=SWAPON_FAILED"
+            echo "ERR=$on_out2"
+            exit 0
+          fi
+        fi
+        echo "LOG=Activated swap at $SWAP_PATH (swapon)"
+
+        if [ "$PERSIST" -eq 1 ] && [ -f /etc/fstab ]; then
+          if [ ! -f /etc/fstab.serverctl.bak ]; then
+            run_priv cp /etc/fstab /etc/fstab.serverctl.bak 2>/dev/null || true
+          fi
+          tmp_fstab=$(mktemp)
+          awk -v p="$SWAP_PATH" '$1 != p {print}' /etc/fstab > "$tmp_fstab"
+          printf '%s none swap sw 0 0\\n' "$SWAP_PATH" >> "$tmp_fstab"
+          run_priv cp "$tmp_fstab" /etc/fstab
+          run_priv chmod 644 /etc/fstab
+          rm -f "$tmp_fstab"
+          echo "LOG=Added persistent entry to /etc/fstab"
+        fi
+
+        if [ -n "$SWAPPINESS" ]; then
+          run_priv sysctl -w "vm.swappiness=$SWAPPINESS" >/dev/null 2>&1
+          if [ -d /etc/sysctl.d ]; then
+            printf 'vm.swappiness=%s\n' "$SWAPPINESS" | run_priv tee /etc/sysctl.d/99-serverctl-swap.conf >/dev/null 2>&1
+          fi
+          echo "LOG=Configured vm.swappiness=$SWAPPINESS"
+        fi
+
+        echo "STATUS=OK"
+        """
+        let res = await execAllowFail(script, timeout: 120)
+        var status = "UNKNOWN"
+        var errDetail = ""
+        var availKb: Int64 = 0
+        var neededKb: Int64 = 0
+        var logs: [String] = []
+
+        for rawLine in res.stdout.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("STATUS=") {
+                status = String(line.dropFirst(7))
+            } else if line.hasPrefix("ERR=") {
+                errDetail = String(line.dropFirst(4))
+            } else if line.hasPrefix("LOG=") {
+                logs.append(String(line.dropFirst(4)))
+            } else if line.hasPrefix("AVAIL_KB=") {
+                availKb = Int64(line.dropFirst(9)) ?? 0
+            } else if line.hasPrefix("NEEDED_KB=") {
+                neededKb = Int64(line.dropFirst(10)) ?? 0
+            }
+        }
+
+        switch status {
+        case "OK":
+            let sizeText = Formatters.bytes(Int64(sizeMB) * 1024 * 1024)
+            return SwapOperationResult(
+                success: true,
+                message: "Added \(sizeText) swap memory at \(trimmedPath).",
+                logs: logs
+            )
+        case "NO_PRIVS":
+            throw RemoteError.failed("Root or sudo privileges are required to add swap memory.")
+        case "IS_DIR":
+            throw RemoteError.failed("Target path \(trimmedPath) is a directory.")
+        case "EXISTS":
+            throw RemoteError.failed("A file already exists at \(trimmedPath). Choose another path (e.g. /swapfile2) or enable 'Replace existing'.")
+        case "NO_SPACE":
+            throw RemoteError.failed("Insufficient disk space. Available: \(Formatters.bytes(availKb * 1024)), required (including 256 MB safety buffer): \(Formatters.bytes(neededKb * 1024)).")
+        case "SWAPOFF_FAILED":
+            throw RemoteError.failed("Could not disable existing swap at \(trimmedPath): \(errDetail)")
+        case "ALLOC_FAILED", "MKSWAP_FAILED", "SWAPON_FAILED":
+            throw RemoteError.failed("Failed to enable swap at \(trimmedPath): \(errDetail.isEmpty ? res.stderr : errDetail)")
+        default:
+            let msg = [res.stderr, res.stdout].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RemoteError.failed(msg.isEmpty ? "Unexpected error creating swap." : msg)
+        }
+    }
+
+    func removeSwapMemory(path: String) async throws -> SwapOperationResult {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedPath.hasPrefix("/"),
+              trimmedPath.count > 1,
+              !trimmedPath.contains(".."),
+              trimmedPath.range(of: #"^/[A-Za-z0-9._/-]+$"#, options: .regularExpression) != nil else {
+            throw RemoteError.failed("Invalid swap path '\(path)'.")
+        }
+        let pathB64 = Data(trimmedPath.utf8).base64EncodedString()
+        let script = """
+        set +e
+        SWAP_PATH=$(echo '\(pathB64)' | base64 -d)
+
+        run_priv() {
+          if [ "$(id -u 2>/dev/null || echo 1000)" -eq 0 ]; then
+            "$@"
+          else
+            sudo -n "$@"
+          fi
+        }
+
+        if [ "$(id -u 2>/dev/null || echo 1000)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+          echo "STATUS=NO_PRIVS"
+          exit 0
+        fi
+
+        if grep -qE "^${SWAP_PATH}[[:space:]]" /proc/swaps 2>/dev/null; then
+          off_err=$(run_priv swapoff "$SWAP_PATH" 2>&1)
+          if [ $? -ne 0 ]; then
+            echo "STATUS=SWAPOFF_FAILED"
+            echo "ERR=$off_err"
+            exit 0
+          fi
+          echo "LOG=Deactivated swap $SWAP_PATH (swapoff)"
+        fi
+
+        if [ -f /etc/fstab ]; then
+          tmp_fstab=$(mktemp)
+          awk -v p="$SWAP_PATH" '$1 != p {print}' /etc/fstab > "$tmp_fstab"
+          run_priv cp "$tmp_fstab" /etc/fstab
+          run_priv chmod 644 /etc/fstab
+          rm -f "$tmp_fstab"
+          echo "LOG=Removed $SWAP_PATH entry from /etc/fstab"
+        fi
+
+        if [ -f "$SWAP_PATH" ] && [ ! -b "$SWAP_PATH" ]; then
+          run_priv rm -f "$SWAP_PATH"
+          echo "LOG=Deleted swap file $SWAP_PATH"
+        fi
+
+        echo "STATUS=OK"
+        """
+        let res = await execAllowFail(script, timeout: 60)
+        var status = "UNKNOWN"
+        var errDetail = ""
+        var logs: [String] = []
+        for rawLine in res.stdout.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("STATUS=") { status = String(line.dropFirst(7)) }
+            else if line.hasPrefix("ERR=") { errDetail = String(line.dropFirst(4)) }
+            else if line.hasPrefix("LOG=") { logs.append(String(line.dropFirst(4))) }
+        }
+        switch status {
+        case "OK":
+            return SwapOperationResult(success: true, message: "Removed swap memory \(trimmedPath).", logs: logs)
+        case "NO_PRIVS":
+            throw RemoteError.failed("Root or sudo privileges are required to remove swap memory.")
+        case "SWAPOFF_FAILED":
+            throw RemoteError.failed("Failed to turn off swap \(trimmedPath): \(errDetail)")
+        default:
+            throw RemoteError.failed(errDetail.isEmpty ? "Failed to remove swap \(trimmedPath)." : errDetail)
+        }
+    }
+
+    func setSwappiness(_ value: Int) async throws -> SwapOperationResult {
+        let clamped = min(100, max(0, value))
+        let script = """
+        set +e
+        run_priv() {
+          if [ "$(id -u 2>/dev/null || echo 1000)" -eq 0 ]; then
+            "$@"
+          else
+            sudo -n "$@"
+          fi
+        }
+        if [ "$(id -u 2>/dev/null || echo 1000)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+          echo "STATUS=NO_PRIVS"
+          exit 0
+        fi
+        out=$(run_priv sysctl -w "vm.swappiness=\(clamped)" 2>&1)
+        if [ $? -ne 0 ]; then
+          echo "STATUS=FAILED"
+          echo "ERR=$out"
+          exit 0
+        fi
+        if [ -d /etc/sysctl.d ]; then
+          printf 'vm.swappiness=%s\\n' "\(clamped)" | run_priv tee /etc/sysctl.d/99-serverctl-swap.conf >/dev/null 2>&1
+        fi
+        echo "STATUS=OK"
+        """
+        let res = await execAllowFail(script, timeout: 15)
+        if res.stdout.contains("STATUS=OK") {
+            return SwapOperationResult(
+                success: true,
+                message: "Set vm.swappiness = \(clamped) (persisted).",
+                logs: ["sysctl -w vm.swappiness=\(clamped)", "Saved /etc/sysctl.d/99-serverctl-swap.conf"]
+            )
+        } else if res.stdout.contains("STATUS=NO_PRIVS") {
+            throw RemoteError.failed("Root or sudo privileges are required to change vm.swappiness.")
+        } else {
+            throw RemoteError.failed("Failed to update vm.swappiness.")
+        }
+    }
+
+    // MARK: - Storage & Automatic Disk Expansion
+
+    func fetchStorageOverview(rescan: Bool = false) async throws -> StorageOverview {
+        let script = """
+        set +e
+        run_priv() {
+          if [ "$(id -u 2>/dev/null || echo 1000)" -eq 0 ]; then
+            "$@"
+          else
+            sudo -n "$@"
+          fi
+        }
+
+        if [ "\(rescan ? 1 : 0)" -eq 1 ]; then
+          for f in /sys/class/block/*/device/rescan; do
+            [ -e "$f" ] && run_priv sh -c "echo 1 > '$f'" 2>/dev/null || true
+          done
+          command -v partprobe >/dev/null 2>&1 && run_priv partprobe 2>/dev/null || true
+          command -v udevadm >/dev/null 2>&1 && run_priv udevadm settle 2>/dev/null || true
+        fi
+
+        has_lvm=0
+        command -v lvs >/dev/null 2>&1 && lvs --noheadings >/dev/null 2>&1 && has_lvm=1
+        has_growpart=0
+        command -v growpart >/dev/null 2>&1 && has_growpart=1
+        echo "HAS_LVM=$has_lvm"
+        echo "HAS_GROWPART=$has_growpart"
+
+        # Physical disks
+        if command -v lsblk >/dev/null 2>&1; then
+          lsblk -bdno NAME,SIZE,TYPE,MODEL 2>/dev/null | while IFS= read -r line; do
+            dname=$(echo "$line" | awk '{print $1}')
+            dsize=$(echo "$line" | awk '{print $2}')
+            dtype=$(echo "$line" | awk '{print $3}')
+            dmodel=$(echo "$line" | awk '{$1=""; $2=""; $3=""; sub(/^[ \t]+/, ""); print}')
+            [ "$dtype" != "disk" ] && continue
+            case "$dname" in
+              loop*|ram*|sr*|fd*|zram*) continue ;;
+            esac
+            pcount=$(lsblk -bno TYPE "/dev/$dname" 2>/dev/null | grep -c "^part$" || echo 0)
+            parts_sum=$(lsblk -bdno TYPE,SIZE "/dev/$dname" 2>/dev/null | awk '$1=="part" {s+=$2} END {print s+0}')
+            unalloc=0
+            if [ "${pcount:-0}" -gt 0 ] && [ "${dsize:-0}" -gt "${parts_sum:-0}" ]; then
+              unalloc=$(( dsize - parts_sum ))
+            fi
+            printf 'DISK=%s|%s|%s|%s|%s\n' "$dname" "${dsize:-0}" "${dmodel:-Virtual Disk}" "${pcount:-0}" "$unalloc"
+          done
+        fi
+
+        # Mounted real filesystems
+        df -PT -B1 2>/dev/null | awk 'NR>1 && $1 ~ /^\\// && $2 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|devpts|sysfs|proc|cgroup|fuse)/ && $1 !~ /^\\/dev\\/loop/ {
+          gsub("%", "", $6);
+          print $1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7
+        }' | while IFS='|' read -r dev fstype tot used avail pct mnt; do
+          # Resolve mount source cleanly if findmnt exists
+          src=$(findmnt -n -o SOURCE "$mnt" 2>/dev/null || echo "$dev")
+          [ -z "$src" ] && src="$dev"
+          devtype=""
+          pkname=""
+          part_size=0
+          disk_size=0
+          is_lvm=0
+          unalloc=0
+
+          if command -v lsblk >/dev/null 2>&1; then
+            devtype=$(lsblk -no TYPE "$src" 2>/dev/null | head -n 1)
+            pkname=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1)
+            part_size=$(lsblk -bdno SIZE "$src" 2>/dev/null | head -n 1)
+            part_size=${part_size:-0}
+          fi
+
+          if [ "$devtype" = "lvm" ]; then
+            is_lvm=1
+            if command -v lvs >/dev/null 2>&1; then
+              vg=$(lvs --noheadings -o vg_name "$src" 2>/dev/null | tr -d ' ' | head -n 1)
+              if [ -n "$vg" ]; then
+                vg_free=$(vgs --noheadings --units B --nosuffix -o vg_free "$vg" 2>/dev/null | tr -d ' ' | cut -d. -f1 | head -n 1)
+                unalloc=$(( unalloc + ${vg_free:-0} ))
+                for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
+                  pv_pk=$(lsblk -no PKNAME "$pv" 2>/dev/null | head -n 1)
+                  if [ -n "$pv_pk" ]; then
+                    pkname="$pv_pk"
+                    d_sz=$(lsblk -bdno SIZE "/dev/$pv_pk" 2>/dev/null | head -n 1)
+                    disk_size=${d_sz:-0}
+                    p_sum=$(lsblk -bdno TYPE,SIZE "/dev/$pv_pk" 2>/dev/null | awk '$1=="part" {s+=$2} END {print s+0}')
+                    if [ "${d_sz:-0}" -gt "${p_sum:-0}" ]; then
+                      unalloc=$(( unalloc + d_sz - p_sum ))
+                    fi
+                  fi
+                done
+              fi
+            fi
+          elif [ -n "$pkname" ]; then
+            disk_size=$(lsblk -bdno SIZE "/dev/$pkname" 2>/dev/null | head -n 1)
+            disk_size=${disk_size:-0}
+            p_sum=$(lsblk -bdno TYPE,SIZE "/dev/$pkname" 2>/dev/null | awk '$1=="part" {s+=$2} END {print s+0}')
+            if [ "${disk_size:-0}" -gt "${p_sum:-0}" ]; then
+              unalloc=$(( disk_size - p_sum ))
+            fi
+          fi
+
+          if [ "${part_size:-0}" -gt "${tot:-0}" ]; then
+            fs_gap=$(( part_size - tot ))
+            if [ "$fs_gap" -gt 52428800 ]; then
+              unalloc=$(( unalloc + fs_gap ))
+            fi
+          fi
+
+          printf 'PART=%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$mnt" "$src" "${pkname:-}" "$fstype" "${tot:-0}" "${used:-0}" "${avail:-0}" "${pct:-0}" "${disk_size:-0}" "${part_size:-0}" "$unalloc" "$is_lvm"
+        done
+        """
+        let output = try await exec(script, timeout: 25)
+        var overview = StorageOverview()
+
+        for rawLine in output.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("HAS_LVM=") {
+                overview.hasLVM = line.dropFirst(8) == "1"
+            } else if line.hasPrefix("HAS_GROWPART=") {
+                overview.hasGrowpart = line.dropFirst(13) == "1"
+            } else if line.hasPrefix("DISK=") {
+                let p = line.dropFirst(5).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                if p.count >= 5 {
+                    overview.physicalDisks.append(PhysicalDiskInfo(
+                        name: p[0],
+                        sizeBytes: Int64(p[1]) ?? 0,
+                        model: p[2].isEmpty ? "Virtual Disk" : p[2],
+                        partitionsCount: Int(p[3]) ?? 0,
+                        unallocatedBytes: Int64(p[4]) ?? 0
+                    ))
+                }
+            } else if line.hasPrefix("PART=") {
+                let p = line.dropFirst(5).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                if p.count >= 12 {
+                    let unalloc = Int64(p[10]) ?? 0
+                    overview.partitions.append(DiskPartitionInfo(
+                        mountPoint: p[0],
+                        device: p[1],
+                        parentDisk: p[2],
+                        fsType: p[3],
+                        totalBytes: Int64(p[4]) ?? 0,
+                        usedBytes: Int64(p[5]) ?? 0,
+                        availBytes: Int64(p[6]) ?? 0,
+                        usePercent: Double(p[7]) ?? 0,
+                        diskSizeBytes: Int64(p[8]) ?? 0,
+                        partSizeBytes: Int64(p[9]) ?? 0,
+                        unallocatedBytes: unalloc,
+                        isLVM: p[11] == "1",
+                        canExpand: unalloc >= 52_428_800 // >= 50 MB expandable
+                    ))
+                }
+            }
+        }
+        return overview
+    }
+
+    func autoExpandStorage(mountPoint: String? = "/") async throws -> StorageExpandResult {
+        let targetMount = (mountPoint ?? "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard targetMount.hasPrefix("/"),
+              !targetMount.contains(".."),
+              targetMount.range(of: #"^/[A-Za-z0-9._/-]*$"#, options: .regularExpression) != nil else {
+            throw RemoteError.failed("Invalid mount point '\(targetMount)'.")
+        }
+        let mntB64 = Data(targetMount.utf8).base64EncodedString()
+
+        let script = """
+        set +e
+        TARGET_MNT=$(echo '\(mntB64)' | base64 -d)
+
+        run_priv() {
+          if [ "$(id -u 2>/dev/null || echo 1000)" -eq 0 ]; then
+            "$@"
+          else
+            sudo -n "$@"
+          fi
+        }
+
+        if [ "$(id -u 2>/dev/null || echo 1000)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+          echo "STATUS=NO_PRIVS"
+          exit 0
+        fi
+
+        before_bytes=$(df -B1 -P "$TARGET_MNT" 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)
+        echo "BEFORE_BYTES=${before_bytes:-0}"
+
+        # 1. Rescan block devices so kernel detects cloud volume resize
+        echo "LOG=Rescanning kernel block devices..."
+        for f in /sys/class/block/*/device/rescan; do
+          if [ -e "$f" ]; then
+            run_priv sh -c "echo 1 > '$f'" 2>/dev/null || true
+          fi
+        done
+        command -v partprobe >/dev/null 2>&1 && run_priv partprobe 2>/dev/null || true
+        command -v udevadm >/dev/null 2>&1 && run_priv udevadm settle 2>/dev/null || true
+
+        src=$(findmnt -n -o SOURCE "$TARGET_MNT" 2>/dev/null || df -P "$TARGET_MNT" 2>/dev/null | awk 'NR==2 {print $1}')
+        fstype=$(findmnt -n -o FSTYPE "$TARGET_MNT" 2>/dev/null || blkid -o value -s TYPE "$src" 2>/dev/null)
+        if [ -z "$src" ]; then
+          echo "STATUS=NO_DEVICE"
+          exit 0
+        fi
+        echo "LOG=Target mount: $TARGET_MNT -> device $src (fs: ${fstype:-unknown})"
+
+        grow_partition() {
+          local part_dev="$1"
+          local pkname=$(lsblk -no PKNAME "$part_dev" 2>/dev/null | head -n 1)
+          if [ -z "$pkname" ]; then
+            echo "LOG=No parent disk found for $part_dev (skipping partition resize)"
+            return 0
+          fi
+          local disk_dev="/dev/$pkname"
+          local base_part=$(basename "$part_dev")
+          local part_num=$(cat "/sys/class/block/$base_part/partition" 2>/dev/null || echo "")
+          if [ -z "$part_num" ]; then
+            part_num=$(echo "$base_part" | sed -E 's/^.*[^0-9]([0-9]+)$/\\1/')
+          fi
+          if [ -z "$part_num" ]; then
+            echo "LOG=Could not determine partition number for $part_dev"
+            return 0
+          fi
+
+          if ! command -v growpart >/dev/null 2>&1; then
+            echo "LOG=Installing growpart utility..."
+            if command -v apt-get >/dev/null 2>&1; then
+              DEBIAN_FRONTEND=noninteractive run_priv apt-get update -qq 2>/dev/null || true
+              DEBIAN_FRONTEND=noninteractive run_priv apt-get install -y -qq cloud-guest-utils 2>/dev/null || true
+            elif command -v dnf >/dev/null 2>&1; then
+              run_priv dnf install -y -q cloud-utils-growpart 2>/dev/null || true
+            elif command -v yum >/dev/null 2>&1; then
+              run_priv yum install -y -q cloud-utils-growpart 2>/dev/null || true
+            fi
+          fi
+
+          if command -v growpart >/dev/null 2>&1; then
+            gp_out=$(run_priv growpart "$disk_dev" "$part_num" 2>&1)
+            gp_rc=$?
+            if [ $gp_rc -eq 0 ]; then
+              echo "LOG=growpart $disk_dev $part_num -> $gp_out"
+            elif echo "$gp_out" | grep -qi "NOCHANGE"; then
+              echo "LOG=Partition $part_dev is already at maximum size"
+            else
+              echo "LOG=growpart notice: $gp_out"
+            fi
+          elif command -v parted >/dev/null 2>&1; then
+            echo "LOG=Using parted fallback on $disk_dev partition $part_num..."
+            pt_out=$(run_priv parted -s "$disk_dev" resizepart "$part_num" 100% 2>&1)
+            echo "LOG=parted: ${pt_out:-done}"
+          else
+            echo "LOG=Neither growpart nor parted available; skipping partition step"
+          fi
+
+          command -v partprobe >/dev/null 2>&1 && run_priv partprobe "$disk_dev" 2>/dev/null || true
+          command -v udevadm >/dev/null 2>&1 && run_priv udevadm settle 2>/dev/null || true
+        }
+
+        devtype=$(lsblk -no TYPE "$src" 2>/dev/null | head -n 1)
+        if [ "$devtype" = "lvm" ]; then
+          echo "LOG=Detected LVM volume ($src)"
+          vg=$(lvs --noheadings -o vg_name "$src" 2>/dev/null | tr -d ' ' | head -n 1)
+          if [ -n "$vg" ]; then
+            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
+              pv_type=$(lsblk -no TYPE "$pv" 2>/dev/null | head -n 1)
+              if [ "$pv_type" = "part" ]; then
+                grow_partition "$pv"
+              fi
+              pv_out=$(run_priv pvresize "$pv" 2>&1)
+              echo "LOG=pvresize $pv: $pv_out"
+            done
+          fi
+          lv_out=$(run_priv lvextend -l +100%FREE "$src" 2>&1)
+          echo "LOG=lvextend: ${lv_out:-completed}"
+        elif [ "$devtype" = "part" ]; then
+          grow_partition "$src"
+        else
+          echo "LOG=Device type is '${devtype:-disk}', proceeding directly to filesystem resize"
+        fi
+
+        # 4. Resize filesystem online
+        fs_rc=0
+        case "$fstype" in
+          ext2|ext3|ext4)
+            fs_out=$(run_priv resize2fs "$src" 2>&1)
+            fs_rc=$?
+            echo "LOG=resize2fs $src -> $fs_out"
+            ;;
+          xfs)
+            fs_out=$(run_priv xfs_growfs "$TARGET_MNT" 2>&1)
+            fs_rc=$?
+            echo "LOG=xfs_growfs $TARGET_MNT -> $fs_out"
+            ;;
+          btrfs)
+            fs_out=$(run_priv btrfs filesystem resize max "$TARGET_MNT" 2>&1)
+            fs_rc=$?
+            echo "LOG=btrfs filesystem resize max $TARGET_MNT -> $fs_out"
+            ;;
+          *)
+            echo "STATUS=UNSUPPORTED_FS"
+            echo "ERR=Unsupported filesystem type: $fstype"
+            exit 0
+            ;;
+        esac
+
+        after_bytes=$(df -B1 -P "$TARGET_MNT" 2>/dev/null | awk 'NR==2 {print $2}' || echo 0)
+        echo "AFTER_BYTES=${after_bytes:-0}"
+
+        if [ $fs_rc -ne 0 ]; then
+          echo "STATUS=FS_FAILED"
+          echo "ERR=$fs_out"
+          exit 0
+        fi
+        echo "STATUS=OK"
+        """
+
+        let res = await execAllowFail(script, timeout: 120)
+        var status = "UNKNOWN"
+        var errDetail = ""
+        var beforeBytes: Int64 = 0
+        var afterBytes: Int64 = 0
+        var logs: [String] = []
+
+        for rawLine in res.stdout.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("STATUS=") { status = String(line.dropFirst(7)) }
+            else if line.hasPrefix("ERR=") { errDetail = String(line.dropFirst(4)) }
+            else if line.hasPrefix("BEFORE_BYTES=") { beforeBytes = Int64(line.dropFirst(13)) ?? 0 }
+            else if line.hasPrefix("AFTER_BYTES=") { afterBytes = Int64(line.dropFirst(12)) ?? 0 }
+            else if line.hasPrefix("LOG=") { logs.append(String(line.dropFirst(4))) }
+        }
+
+        switch status {
+        case "OK":
+            let gained = max(0, afterBytes - beforeBytes)
+            let msg: String
+            if gained > 1_048_576 {
+                msg = "Expanded \(targetMount) from \(Formatters.bytes(beforeBytes)) to \(Formatters.bytes(afterBytes)) (+\(Formatters.bytes(gained)))."
+            } else {
+                msg = "Storage \(targetMount) (\(Formatters.bytes(afterBytes))) is already using all available disk space."
+            }
+            return StorageExpandResult(
+                success: true,
+                message: msg,
+                beforeBytes: beforeBytes,
+                afterBytes: afterBytes,
+                logs: logs
+            )
+        case "NO_PRIVS":
+            throw RemoteError.failed("Root or sudo privileges are required to expand disk partitions and filesystems.")
+        case "NO_DEVICE":
+            throw RemoteError.failed("Could not detect underlying block device for \(targetMount).")
+        case "UNSUPPORTED_FS", "FS_FAILED":
+            throw RemoteError.failed("Filesystem expansion failed: \(errDetail.isEmpty ? res.stderr : errDetail)")
+        default:
+            let msg = [res.stderr, res.stdout].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RemoteError.failed(msg.isEmpty ? "Unexpected error expanding storage." : msg)
+        }
+    }
 }
 
 

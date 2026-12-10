@@ -243,8 +243,19 @@ struct TerminalScreen: View {
         }
         .onAppear {
             customSnippets = CustomSnippetsStore.load()
+            let initialDir = app.pendingTerminalDirectory ?? workingDirectory
+            app.pendingTerminalDirectory = nil
             if tabs.isEmpty {
-                addNewTab(workingDir: workingDirectory, title: workingDirectory != nil ? "Session 1 (\(workingDirectory!))" : "Session 1")
+                let initialTitle: String
+                if let dir = initialDir, !dir.isEmpty {
+                    let folder = (dir as NSString).lastPathComponent
+                    initialTitle = "Session 1 (\(folder.isEmpty ? "/" : folder))"
+                } else {
+                    initialTitle = "Session 1"
+                }
+                addNewTab(workingDir: initialDir, title: initialTitle)
+            } else if let dir = initialDir, !dir.isEmpty {
+                addNewTab(workingDir: dir)
             }
             if !app.pendingTerminalCommand.isEmpty {
                 let cmd = app.pendingTerminalCommand
@@ -256,6 +267,11 @@ struct TerminalScreen: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 inputFocused = true
             }
+        }
+        .onChange(of: app.pendingTerminalDirectory) { _, newDir in
+            guard let dir = newDir, !dir.isEmpty else { return }
+            app.pendingTerminalDirectory = nil
+            addNewTab(workingDir: dir)
         }
         .onChange(of: app.pendingTerminalCommand) { _, newCmd in
             guard !newCmd.isEmpty else { return }

@@ -150,7 +150,43 @@ struct FilesView: View {
             }
             
             Spacer()
-            
+
+            Button {
+                app.openTerminal(workingDirectory: path)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "terminal")
+                    Text("Open Terminal")
+                }
+                .font(STT.monoXs)
+                .foregroundStyle(app.accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(app.accent.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(app.accent.opacity(0.35), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Open in-app Terminal at \(path)")
+
+            Button {
+                app.openNativeTerminal(workingDirectory: path)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.arrow.up.forward")
+                    Text("Terminal.app")
+                }
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc300)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(STT.zinc900)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Open macOS Terminal.app at \(path)")
+
             // Show/Hide dotfiles toggle
             Button(action: { showHidden.toggle() }) {
                 HStack(spacing: 4) {
@@ -278,8 +314,12 @@ struct FilesView: View {
                     .contextMenu {
                         if item.isDirectory {
                             Button("Open Directory") { Task { await go(item.path) } }
+                            Button("Open Terminal Here") { app.openTerminal(workingDirectory: item.path) }
+                            Button("Open in Terminal.app") { app.openNativeTerminal(workingDirectory: item.path) }
                         } else {
                             Button("Edit File") { editingFile = item }
+                            Button("Open Terminal in Folder") { app.openTerminal(workingDirectory: path) }
+                            Button("Open Folder in Terminal.app") { app.openNativeTerminal(workingDirectory: path) }
                         }
                         Button("Permissions & Ownership") { permissionsFile = item }
                         Divider()
